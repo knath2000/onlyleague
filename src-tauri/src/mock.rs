@@ -1,4 +1,5 @@
 use crate::baseline::{BaselineStats, BaselineStatus, ItemPick, MetaBaseline, RunePage};
+use crate::lanes::{GameMode, Role};
 use crate::lcu::champselect;
 use crate::lcu::game::ConnectionStatus;
 use crate::liveclient;
@@ -194,13 +195,13 @@ fn champions() -> HashMap<i64, String> {
     .collect()
 }
 
-fn baseline_fixture() -> MetaBaseline {
+pub fn baseline_fixture() -> MetaBaseline {
     MetaBaseline {
         champion: "Ahri".to_string(),
-        position: "MID".to_string(),
+        position: Role::Mid,
         position_source: "assigned".to_string(),
         patch: "mock".to_string(),
-        game_mode: "ranked".to_string(),
+        game_mode: GameMode::Ranked,
         starting_items: vec![
             "Doran's Ring".to_string(),
             "Health Potion".to_string(),
@@ -232,7 +233,7 @@ fn baseline_fixture() -> MetaBaseline {
         .into_iter()
         .map(str::to_string)
         .collect(),
-        skill_priority: vec!["W".to_string(), "Q".to_string(), "E".to_string()],
+        skill_priority: vec!["Q".to_string(), "W".to_string(), "E".to_string()],
         runes: RunePage {
             primary_page: "Domination".to_string(),
             primary_runes: vec![

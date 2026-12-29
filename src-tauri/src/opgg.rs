@@ -1,6 +1,7 @@
 mod dsl;
 
-use crate::baseline::{BaselineStats, ItemPick, MetaBaseline, RunePage};
+use crate::baseline::{BaselineStats, ItemPick, MetaBaseline, RunePage, skill_priority};
+use crate::lanes::{GameMode, Role};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -26,8 +27,8 @@ impl OpggClient {
     pub async fn champion_analysis(
         &self,
         champion: &str,
-        role: &str,
-        game_mode: &str,
+        role: Role,
+        game_mode: GameMode,
         patch: &str,
     ) -> Result<MetaBaseline, String> {
         let fields = [
@@ -47,8 +48,8 @@ impl OpggClient {
 
         let arguments = json!({
             "champion": champion_slug(champion),
-            "position": role_to_opgg(role),
-            "game_mode": game_mode,
+            "position": role.opgg(),
+            "game_mode": game_mode.as_str(),
             "lang": "en_US",
             "client_app": APP_NAME,
             "desired_output_fields": fields,
@@ -66,12 +67,12 @@ impl OpggClient {
     }
 
     /// When a mode has no assigned lane (Practice Tool / Blind / Quickplay), ask OP.GG for
-    /// the champion's most-played position and return it uppercase (e.g. "MID").
+    /// the champion's most-played position.
     pub async fn primary_position(
         &self,
         champion: &str,
-        game_mode: &str,
-    ) -> Result<Option<String>, String> {
+        game_mode: GameMode,
+    ) -> Result<Option<Role>, String> {
         let fields = [
             "champion",
             "position",
@@ -80,7 +81,7 @@ impl OpggClient {
         let arguments = json!({
             "champion": champion_slug(champion),
             "position": "mid",
-            "game_mode": game_mode,
+            "game_mode": game_mode.as_str(),
             "lang": "en_US",
             "client_app": APP_NAME,
             "desired_output_fields": fields,
@@ -268,31 +269,11 @@ pub fn champion_slug(name: &str) -> String {
     out
 }
 
-pub fn role_to_opgg(role: &str) -> &'static str {
-    match role {
-        "TOP" => "top",
-        "JUNGLE" => "jungle",
-        "ADC" => "adc",
-        "SUPPORT" => "support",
-        _ => "mid",
-    }
-}
-
-pub fn game_mode_for_queue(queue_id: Option<i64>) -> &'static str {
-    match queue_id {
-        Some(440) => "flex",
-        Some(450) => "aram",
-        Some(900) | Some(1900) => "urf",
-        Some(1300) => "nexus_blitz",
-        _ => "ranked",
-    }
-}
-
 fn build_baseline(
     value: &Value,
     champion: &str,
-    role: &str,
-    game_mode: &str,
+    role: Role,
+    game_mode: GameMode,
 ) -> Result<MetaBaseline, String> {
     let data = value.get("data").ok_or("OP.GG response has no data")?;
 
@@ -302,10 +283,10 @@ fn build_baseline(
 
     Ok(MetaBaseline {
         champion: champion.to_string(),
-        position: role.to_string(),
+        position: role,
         position_source: "assigned".to_string(),
         patch: String::new(),
-        game_mode: game_mode.to_string(),
+        game_mode,
         starting_items: names(&data["starter_items"]),
         boots: names(&data["boots"]),
         core_items: names(&data["core_items"]),
@@ -381,32 +362,20 @@ fn string_or_empty(value: &Value) -> String {
     value.as_str().unwrap_or("").to_string()
 }
 
-fn skill_priority(order: &[String]) -> Vec<String> {
-    let mut counts: Vec<(String, usize, usize)> = Vec::new();
-    for (index, skill) in order.iter().enumerate() {
-        if skill == "R" {
-            continue;
-        }
-        if let Some(entry) = counts.iter_mut().find(|(name, _, _)| name == skill) {
-            entry.1 += 1;
-        } else {
-            counts.push((skill.clone(), 1, index));
-        }
-    }
-    counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)));
-    counts.into_iter().map(|(name, _, _)| name).collect()
-}
-
-fn pick_primary_position(value: &Value) -> Option<String> {
+fn pick_primary_position(value: &Value) -> Option<Role> {
     let positions = value
         .get("data")?
         .get("summary")?
         .get("positions")?
         .as_array()?;
 
-    let mut best: Option<(String, f64, f64, f64)> = None;
+    let mut best: Option<(Role, f64, f64, f64)> = None;
     for position in positions {
-        let Some(name) = position.get("name").and_then(Value::as_str) else {
+        let Some(role) = position
+            .get("name")
+            .and_then(Value::as_str)
+            .and_then(|name| Role::from_name(name).assigned())
+        else {
             continue;
         };
         let stats = position.get("stats");
@@ -430,11 +399,11 @@ fn pick_primary_position(value: &Value) -> Option<String> {
             }
         };
         if better {
-            best = Some((name.to_uppercase(), play, role_rate, win_rate));
+            best = Some((role, play, role_rate, win_rate));
         }
     }
 
-    best.map(|(name, _, _, _)| name)
+    best.map(|(role, _, _, _)| role)
 }
 
 #[cfg(test)]
@@ -472,22 +441,16 @@ class Stats: play,role_rate,win_rate
 
 LolGetChampionAnalysis("PANTH","MID",Data(Summary([Position("TOP",Stats(1000,0.4,0.5)),Position("JUNGLE",Stats(5000,0.45,0.52)),Position("MID",Stats(2000,0.1,0.5))])))"#;
         let value = dsl::parse(sample).unwrap();
-        assert_eq!(pick_primary_position(&value), Some("JUNGLE".to_string()));
-    }
-
-    #[test]
-    fn aram_uses_the_mid_request_with_aram_mode() {
-        assert_eq!(role_to_opgg("ARAM"), "mid");
-        assert_eq!(game_mode_for_queue(Some(450)), "aram");
+        assert_eq!(pick_primary_position(&value), Some(Role::Jungle));
     }
 
     #[test]
     fn builds_a_baseline_from_opgg_sample() {
         let value = dsl::parse(AHRI_SAMPLE).unwrap();
-        let baseline = build_baseline(&value, "Ahri", "MID", "ranked").unwrap();
+        let baseline = build_baseline(&value, "Ahri", Role::Mid, GameMode::Ranked).unwrap();
 
         assert_eq!(baseline.champion, "Ahri");
-        assert_eq!(baseline.position, "MID");
+        assert_eq!(baseline.position, Role::Mid);
         assert_eq!(
             baseline.core_items,
             vec!["Malignance", "Shadowflame", "Zhonya's Hourglass"]
@@ -497,7 +460,7 @@ LolGetChampionAnalysis("PANTH","MID",Data(Summary([Position("TOP",Stats(1000,0.4
         assert_eq!(baseline.runes.primary_page, "Domination");
         assert_eq!(baseline.runes.primary_runes[0], "Electrocute");
         assert_eq!(baseline.runes.secondary_page, "Sorcery");
-        assert_eq!(baseline.skill_priority, vec!["W", "Q", "E"]);
+        assert_eq!(baseline.skill_priority, vec!["Q", "W", "E"]);
         assert_eq!(baseline.fourth_items[0].item, "Rabadon's Deathcap");
         assert!((baseline.stats.win_rate - 0.51).abs() < 1e-9);
     }
@@ -508,7 +471,7 @@ LolGetChampionAnalysis("PANTH","MID",Data(Summary([Position("TOP",Stats(1000,0.4
         let baseline = tauri::async_runtime::block_on(async {
             let client = OpggClient::new()?;
             client
-                .champion_analysis("Ahri", "MID", "ranked", "test-patch")
+                .champion_analysis("Ahri", Role::Mid, GameMode::Ranked, "test-patch")
                 .await
         })
         .unwrap();
@@ -525,9 +488,9 @@ LolGetChampionAnalysis("PANTH","MID",Data(Summary([Position("TOP",Stats(1000,0.4
     fn live_primary_position_smoke() {
         let position = tauri::async_runtime::block_on(async {
             let client = OpggClient::new()?;
-            client.primary_position("Ahri", "ranked").await
+            client.primary_position("Ahri", GameMode::Ranked).await
         })
         .unwrap();
-        assert_eq!(position.as_deref(), Some("MID"));
+        assert_eq!(position, Some(Role::Mid));
     }
 }

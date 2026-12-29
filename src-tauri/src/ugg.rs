@@ -1,6 +1,7 @@
-use crate::baseline::{BaselineStats, ItemPick, MetaBaseline, RunePage};
+use crate::baseline::{BaselineStats, ItemPick, MetaBaseline, RunePage, skill_priority};
 use crate::cache;
 use crate::ddragon::PatchData;
+use crate::lanes::{GameMode, Role};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -14,13 +15,6 @@ const REGION_WORLD: &str = "12";
 const RANKS: [&str; 16] = [
     "17", "10", "8", "11", "15", "14", "12", "7", "6", "5", "4", "16", "3", "2", "13", "1",
 ];
-
-const ROLE_JUNGLE: &str = "1";
-const ROLE_SUPPORT: &str = "2";
-const ROLE_ADC: &str = "3";
-const ROLE_TOP: &str = "4";
-const ROLE_MID: &str = "5";
-const ROLE_ARAM: &str = "6";
 
 pub struct UggClient {
     http: reqwest::Client,
@@ -40,16 +34,6 @@ impl UggClient {
             .build()
             .map_err(|error| error.to_string())?;
         Ok(Self { http })
-    }
-
-    /// u.gg only carries the standard ranked and ARAM queues in this feed. Everything
-    /// else (flex, URF, Nexus Blitz, Arena, …) falls back to OP.GG.
-    pub fn supported_mode(game_mode: &str) -> Option<&'static str> {
-        match game_mode {
-            "ranked" => Some("ranked_solo_5x5"),
-            "aram" => Some("normal_aram"),
-            _ => None,
-        }
     }
 
     /// Data Dragon `16.23.1` -> u.gg path segment `16_23`.
@@ -84,11 +68,12 @@ impl UggClient {
     pub async fn overview(
         &self,
         champion_id: i64,
-        game_mode: &str,
+        game_mode: GameMode,
         patch: &str,
     ) -> Result<Value, String> {
-        let mode = Self::supported_mode(game_mode)
-            .ok_or_else(|| format!("u.gg has no overview feed for mode {game_mode}"))?;
+        let mode = game_mode
+            .ugg()
+            .ok_or_else(|| format!("u.gg has no overview feed for mode {}", game_mode.as_str()))?;
         let patch_key = Self::patch_key(patch);
         let api_version = self.api_version(&patch_key).await;
         let url =
@@ -106,19 +91,13 @@ impl UggClient {
     }
 
     /// Picks the champion's most-played role when champ select did not supply one.
-    pub fn infer_role(raw: &Value, game_mode: &str) -> Option<String> {
-        if game_mode == "aram" {
-            return Some("ARAM".to_string());
+    pub fn infer_role(raw: &Value, game_mode: GameMode) -> Option<Role> {
+        if game_mode == GameMode::Aram {
+            return Some(Role::Aram);
         }
-        let mut best: Option<(i64, &'static str)> = None;
-        for (role_key, app_role) in [
-            (ROLE_TOP, "TOP"),
-            (ROLE_JUNGLE, "JUNGLE"),
-            (ROLE_MID, "MID"),
-            (ROLE_ADC, "ADC"),
-            (ROLE_SUPPORT, "SUPPORT"),
-        ] {
-            let Some(overview) = select_overview(raw, role_key) else {
+        let mut best: Option<(i64, Role)> = None;
+        for role in [Role::Top, Role::Jungle, Role::Mid, Role::Adc, Role::Support] {
+            let Some(overview) = select_overview(raw, role) else {
                 continue;
             };
             let matches = overview
@@ -128,10 +107,10 @@ impl UggClient {
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
             if best.is_none_or(|(current, _)| matches > current) {
-                best = Some((matches, app_role));
+                best = Some((matches, role));
             }
         }
-        best.map(|(_, role)| role.to_string())
+        best.map(|(_, role)| role)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -140,14 +119,18 @@ impl UggClient {
         raw: &Value,
         champion: &str,
         champion_id: i64,
-        role: &str,
-        game_mode: &str,
+        role: Role,
+        game_mode: GameMode,
         patch: &str,
         data: &PatchData,
     ) -> Result<MetaBaseline, String> {
-        let role_key = role_key(role).ok_or_else(|| format!("u.gg has no role for {role}"))?;
-        let overview = select_overview(raw, role_key)
-            .ok_or_else(|| format!("u.gg overview missing for {champion} {role} {game_mode}"))?;
+        let overview = select_overview(raw, role).ok_or_else(|| {
+            format!(
+                "u.gg overview missing for {champion} {} {}",
+                role.as_str(),
+                game_mode.as_str()
+            )
+        })?;
 
         let runes = values(overview.get(0));
         let starting = values(overview.get(2));
@@ -202,14 +185,14 @@ impl UggClient {
             .and_then(Value::as_str)
             .map(|order| order.chars().map(|c| c.to_string()).collect::<Vec<_>>())
             .filter(|priority| !priority.is_empty())
-            .unwrap_or_else(|| skill_priority_from_order(&skill_order));
+            .unwrap_or_else(|| skill_priority(&skill_order));
 
         Ok(MetaBaseline {
             champion: champion.to_string(),
-            position: role.to_string(),
+            position: role,
             position_source: "assigned".to_string(),
             patch: patch.to_string(),
-            game_mode: game_mode.to_string(),
+            game_mode,
             starting_items: item_names(&starting_ids, data),
             boots: boots.map(|(_, name)| vec![name]).unwrap_or_default(),
             core_items: item_names(&core_ids, data),
@@ -245,20 +228,9 @@ impl UggClient {
     }
 }
 
-fn role_key(role: &str) -> Option<&'static str> {
-    match role {
-        "TOP" => Some(ROLE_TOP),
-        "JUNGLE" => Some(ROLE_JUNGLE),
-        "MID" => Some(ROLE_MID),
-        "ADC" => Some(ROLE_ADC),
-        "SUPPORT" => Some(ROLE_SUPPORT),
-        "ARAM" => Some(ROLE_ARAM),
-        _ => None,
-    }
-}
-
 /// `raw` is region -> rank -> role -> [overview, …].
-fn select_overview<'a>(raw: &'a Value, role_key: &str) -> Option<&'a Value> {
+fn select_overview(raw: &Value, role: Role) -> Option<&Value> {
+    let role_key = role.ugg()?;
     RANKS.iter().find_map(|rank| {
         raw.get(REGION_WORLD)?
             .get(*rank)?
@@ -409,23 +381,6 @@ fn shard_name(id: i64) -> Option<&'static str> {
         5013 => Some("Tenacity"),
         _ => None,
     }
-}
-
-fn skill_priority_from_order(order: &[String]) -> Vec<String> {
-    let mut counts: Vec<(String, usize, usize)> = Vec::new();
-    for (index, skill) in order.iter().enumerate() {
-        if skill == "R" {
-            continue;
-        }
-        if let Some(entry) = counts.iter_mut().find(|(name, _, _)| name == skill) {
-            entry.1 += 1;
-            entry.2 = index;
-        } else {
-            counts.push((skill.clone(), 1, index));
-        }
-    }
-    counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)));
-    counts.into_iter().map(|(name, _, _)| name).collect()
 }
 
 #[cfg(test)]
@@ -589,8 +544,8 @@ mod tests {
                 &overview_fixture(),
                 "Ahri",
                 103,
-                "MID",
-                "ranked",
+                Role::Mid,
+                GameMode::Ranked,
                 "16.23.1",
                 &data,
             )
@@ -644,27 +599,27 @@ mod tests {
     fn infers_the_role_with_the_largest_sample() {
         let raw = overview_fixture();
         assert_eq!(
-            UggClient::infer_role(&raw, "ranked").as_deref(),
-            Some("MID")
+            UggClient::infer_role(&raw, GameMode::Ranked),
+            Some(Role::Mid)
         );
-        assert_eq!(UggClient::infer_role(&raw, "aram").as_deref(), Some("ARAM"));
+        assert_eq!(
+            UggClient::infer_role(&raw, GameMode::Aram),
+            Some(Role::Aram)
+        );
     }
 
     #[test]
-    fn patch_and_mode_mapping() {
+    fn patch_mapping() {
         assert_eq!(UggClient::patch_key("16.23.1"), "16_23");
         assert_eq!(UggClient::patch_key("16.23"), "16_23");
-        assert_eq!(UggClient::supported_mode("ranked"), Some("ranked_solo_5x5"));
-        assert_eq!(UggClient::supported_mode("aram"), Some("normal_aram"));
-        assert_eq!(UggClient::supported_mode("urf"), None);
     }
 
     #[test]
     #[ignore = "hits the live u.gg stats endpoint"]
     fn live_ugg_overview_smoke() {
         let client = UggClient::new().unwrap();
-        let raw = tauri::async_runtime::block_on(client.overview(103, "ranked", "16.23.1"))
+        let raw = tauri::async_runtime::block_on(client.overview(103, GameMode::Ranked, "16.23.1"))
             .expect("u.gg overview request");
-        assert!(UggClient::infer_role(&raw, "ranked").is_some());
+        assert!(UggClient::infer_role(&raw, GameMode::Ranked).is_some());
     }
 }

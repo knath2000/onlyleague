@@ -5,6 +5,7 @@ mod cache;
 mod commands;
 mod ddragon;
 mod keychain;
+mod lanes;
 mod lcu;
 mod liveclient;
 mod mock;

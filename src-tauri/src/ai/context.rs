@@ -1,3 +1,4 @@
+use crate::lanes::{GameMode, Role};
 use crate::lcu::game::LcuState;
 use crate::liveclient::{InGameState, LivePlayer};
 use serde_json::{Value, json};
@@ -33,28 +34,22 @@ pub fn gather(lcu: &LcuState) -> Result<Context, String> {
     let role = lcu
         .in_game
         .as_ref()
-        .map(|game| game.my_role.clone())
-        .filter(|role| !role.is_empty() && role != "FILL")
+        .and_then(|game| game.my_role.assigned())
         .or_else(|| {
             lcu.champ_select
                 .as_ref()
-                .map(|draft| draft.my_role.clone())
-                .filter(|role| !role.is_empty() && role != "FILL")
+                .and_then(|draft| draft.my_role.assigned())
         })
-        .or_else(|| {
-            lcu.baseline
-                .as_ref()
-                .map(|baseline| baseline.position.clone())
-                .filter(|role| !role.is_empty())
-        })
-        .unwrap_or_else(|| "UNKNOWN".to_string());
+        .or_else(|| lcu.baseline.as_ref().map(|baseline| baseline.position))
+        .map_or("UNKNOWN", Role::as_str)
+        .to_string();
 
     let game_mode = lcu
         .in_game
         .as_ref()
         .map(|game| game.game_mode.clone())
         .filter(|mode| !mode.is_empty())
-        .unwrap_or_else(|| crate::opgg::game_mode_for_queue(lcu.queue_id).to_string());
+        .unwrap_or_else(|| GameMode::for_queue(lcu.queue_id).as_str().to_string());
 
     let (allies, enemies) = if let Some(game) = lcu.in_game.as_ref() {
         (

@@ -15,20 +15,15 @@ pub const SECONDARY_DOMAINS: [&str; 6] = [
     "leagueoflegends.fandom.com",
 ];
 
-pub const ALLOWED_DOMAINS: [&str; 8] = [
-    "u.gg",
-    "mobalytics.gg",
-    "op.gg",
-    "lolalytics.com",
-    "leagueoflegends.com",
-    "wiki.leagueoflegends.com",
-    "metasrc.com",
-    "leagueoflegends.fandom.com",
-];
+/// Every site that may be used as a source, primary sites first.
+pub fn allowed_domains() -> Vec<&'static str> {
+    [&PRIMARY_DOMAINS[..], &SECONDARY_DOMAINS[..]].concat()
+}
 
 /// Keep primary results dominant so the injected block does not get diluted.
 const PRIMARY_RESULT_CAP: usize = 6;
 const SECONDARY_RESULT_CAP: usize = 2;
+const SNIPPET_LENGTH: usize = 700;
 
 type SearchResult = (String, String, String);
 
@@ -55,16 +50,10 @@ pub async fn gather(mode: &str, api_key: Option<&str>, query: &str, patch: &str)
         return Research::default();
     }
 
-    let direct = matches!(mode.as_str(), "exa" | "parallel" | "firecrawl");
-    if direct {
-        let Some(key) = api_key.filter(|key| !key.is_empty()) else {
-            return Research::default();
-        };
-        return match mode.as_str() {
-            "exa" => fetch_exa(key, query, patch).await,
-            "parallel" => fetch_parallel(key, query, patch).await,
-            "firecrawl" => fetch_firecrawl(key, query, patch).await,
-            _ => Research::default(),
+    if let Some(engine) = Engine::from_mode(&mode) {
+        return match api_key.filter(|key| !key.is_empty()) {
+            Some(key) => engine.research(key, query, patch).await,
+            None => Research::default(),
         };
     }
 
@@ -75,215 +64,134 @@ pub async fn gather(mode: &str, api_key: Option<&str>, query: &str, patch: &str)
     }
 }
 
-async fn fetch_exa(key: &str, query: &str, patch: &str) -> Research {
-    let (primary, secondary) = futures_util::future::join(
-        exa_search(key, query, &PRIMARY_DOMAINS, PRIMARY_RESULT_CAP),
-        exa_search(key, query, &SECONDARY_DOMAINS, SECONDARY_RESULT_CAP),
-    )
-    .await;
-    tiered_research("exa", primary, secondary, patch)
+/// A direct search API. They differ only in the request and in how a result is read.
+#[derive(Debug, Clone, Copy)]
+enum Engine {
+    Exa,
+    Parallel,
+    Firecrawl,
 }
 
-async fn exa_search(
-    key: &str,
-    query: &str,
-    domains: &[&str],
-    num_results: usize,
-) -> Result<Vec<SearchResult>, String> {
-    let body = json!({
-        "query": query,
-        "numResults": num_results,
-        "includeDomains": domains,
-        "contents": { "text": { "maxCharacters": 700 } }
-    });
-    let value = post_search("https://api.exa.ai/search", Some(("x-api-key", key)), &body).await?;
-    let results = value
-        .get("results")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    Ok(results
-        .iter()
-        .map(|result| {
-            let title = result
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let url = result
-                .get("url")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let snippet = result
-                .get("text")
-                .or_else(|| result.get("summary"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            (title, url, snippet)
-        })
-        .collect())
-}
-
-async fn fetch_parallel(key: &str, query: &str, patch: &str) -> Research {
-    let (primary, secondary) = futures_util::future::join(
-        parallel_search(key, query, &PRIMARY_DOMAINS, PRIMARY_RESULT_CAP, true),
-        parallel_search(key, query, &SECONDARY_DOMAINS, SECONDARY_RESULT_CAP, false),
-    )
-    .await;
-    tiered_research("parallel", primary, secondary, patch)
-}
-
-async fn parallel_search(
-    key: &str,
-    query: &str,
-    domains: &[&str],
-    num_results: usize,
-    primary: bool,
-) -> Result<Vec<SearchResult>, String> {
-    let objective = if primary {
-        format!("{query}. Prefer u.gg and Mobalytics build pages.")
-    } else {
-        query.to_string()
-    };
-    let body = json!({
-        "objective": objective,
-        "search_queries": [query],
-        "max_results": num_results,
-        "max_chars_per_result": 700,
-        "source_policy": { "include_domains": domains }
-    });
-    let value = post_search(
-        "https://api.parallel.ai/v1beta/search",
-        Some(("x-api-key", key)),
-        &body,
-    )
-    .await?;
-    let results = value
-        .get("results")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    Ok(results
-        .iter()
-        .map(|result| {
-            let title = result
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let url = result
-                .get("url")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let snippet = result
-                .get("excerpts")
-                .and_then(Value::as_array)
-                .map(|excerpts| {
-                    excerpts
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(" … ")
-                })
-                .or_else(|| {
-                    result
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-                .unwrap_or_default();
-            (title, url, snippet)
-        })
-        .collect())
-}
-
-async fn fetch_firecrawl(key: &str, query: &str, patch: &str) -> Research {
-    let (primary, secondary) = futures_util::future::join(
-        firecrawl_search(key, query, &PRIMARY_DOMAINS, PRIMARY_RESULT_CAP),
-        firecrawl_search(key, query, &SECONDARY_DOMAINS, SECONDARY_RESULT_CAP),
-    )
-    .await;
-    tiered_research("firecrawl", primary, secondary, patch)
-}
-
-async fn firecrawl_search(
-    key: &str,
-    query: &str,
-    domains: &[&str],
-    num_results: usize,
-) -> Result<Vec<SearchResult>, String> {
-    let body = json!({
-        "query": query,
-        "limit": num_results,
-        "includeDomains": domains,
-        "scrapeOptions": { "formats": ["markdown"] }
-    });
-    let value = post_search(
-        "https://api.firecrawl.dev/v1/search",
-        Some(("authorization", &format!("Bearer {key}"))),
-        &body,
-    )
-    .await?;
-    let results = value
-        .get("data")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    Ok(results
-        .iter()
-        .map(|result| {
-            let title = result
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let url = result
-                .get("url")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let snippet = result
-                .get("description")
-                .or_else(|| result.get("markdown"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .chars()
-                .take(700)
-                .collect::<String>();
-            (title, url, snippet)
-        })
-        .collect())
-}
-
-async fn post_search(
-    endpoint: &str,
-    header: Option<(&str, &str)>,
-    body: &Value,
-) -> Result<Value, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(25))
-        .build()
-        .map_err(|error| error.to_string())?;
-    let mut request = client
-        .post(endpoint)
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .json(body);
-    if let Some((name, value)) = header {
-        request = request.header(name, value);
+impl Engine {
+    fn from_mode(mode: &str) -> Option<Self> {
+        match mode {
+            "exa" => Some(Self::Exa),
+            "parallel" => Some(Self::Parallel),
+            "firecrawl" => Some(Self::Firecrawl),
+            _ => None,
+        }
     }
-    let response = request.send().await.map_err(|error| error.to_string())?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let raw = response.text().await.unwrap_or_default();
-        return Err(format!("HTTP {status}: {raw}"));
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Exa => "exa",
+            Self::Parallel => "parallel",
+            Self::Firecrawl => "firecrawl",
+        }
     }
-    response
-        .json::<Value>()
-        .await
-        .map_err(|error| error.to_string())
+
+    /// Search both tiers at the same time.
+    async fn research(self, key: &str, query: &str, patch: &str) -> Research {
+        let objective = format!("{query}. Prefer u.gg and Mobalytics build pages.");
+        let (primary, secondary) = futures_util::future::join(
+            self.search(
+                key,
+                self.body(query, &objective, &PRIMARY_DOMAINS, PRIMARY_RESULT_CAP),
+            ),
+            self.search(
+                key,
+                self.body(query, query, &SECONDARY_DOMAINS, SECONDARY_RESULT_CAP),
+            ),
+        )
+        .await;
+        tiered_research(self.name(), primary, secondary, patch)
+    }
+
+    /// `objective` is the goal in words, which only Parallel uses.
+    fn body(self, query: &str, objective: &str, domains: &[&str], limit: usize) -> Value {
+        match self {
+            Self::Exa => json!({
+                "query": query,
+                "numResults": limit,
+                "includeDomains": domains,
+                "contents": { "text": { "maxCharacters": SNIPPET_LENGTH } }
+            }),
+            Self::Parallel => json!({
+                "objective": objective,
+                "search_queries": [query],
+                "max_results": limit,
+                "max_chars_per_result": SNIPPET_LENGTH,
+                "source_policy": { "include_domains": domains }
+            }),
+            Self::Firecrawl => json!({
+                "query": query,
+                "limit": limit,
+                "includeDomains": domains,
+                "scrapeOptions": { "formats": ["markdown"] }
+            }),
+        }
+    }
+
+    async fn search(self, key: &str, body: Value) -> Result<Vec<SearchResult>, String> {
+        let request = reqwest::Client::builder()
+            .timeout(Duration::from_secs(25))
+            .build()
+            .map_err(|error| error.to_string())?;
+        let request = match self {
+            Self::Exa => request
+                .post("https://api.exa.ai/search")
+                .header("x-api-key", key),
+            Self::Parallel => request
+                .post("https://api.parallel.ai/v1beta/search")
+                .header("x-api-key", key),
+            Self::Firecrawl => request
+                .post("https://api.firecrawl.dev/v1/search")
+                .bearer_auth(key),
+        };
+        let response = request
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let raw = response.text().await.unwrap_or_default();
+            return Err(format!("HTTP {status}: {raw}"));
+        }
+        let value = response.json().await.map_err(|error| error.to_string())?;
+        Ok(self.results(&value))
+    }
+
+    fn results(self, value: &Value) -> Vec<SearchResult> {
+        let list = match self {
+            Self::Exa | Self::Parallel => &value["results"],
+            Self::Firecrawl => &value["data"],
+        };
+        list.as_array()
+            .into_iter()
+            .flatten()
+            .map(|result| {
+                let text = |key: &str| result[key].as_str().unwrap_or("").to_string();
+                (text("title"), text("url"), self.snippet(result))
+            })
+            .collect()
+    }
+
+    fn snippet(self, result: &Value) -> String {
+        let (first, second) = match self {
+            Self::Exa => ("text", "summary"),
+            Self::Parallel => ("excerpts", "text"),
+            Self::Firecrawl => ("description", "markdown"),
+        };
+        match result.get(first).or_else(|| result.get(second)) {
+            Some(Value::Array(excerpts)) => excerpts
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" … "),
+            other => other.and_then(Value::as_str).unwrap_or("").to_string(),
+        }
+    }
 }
 
 /// Merge the primary and secondary tier searches, then rank primary results first.
@@ -346,7 +254,7 @@ fn research_from_results(results: Vec<SearchResult>, patch: &str) -> Research {
             url: url.clone(),
         });
         let snippet = snippet.trim().replace('\n', " ");
-        let snippet: String = snippet.chars().take(700).collect();
+        let snippet: String = snippet.chars().take(SNIPPET_LENGTH).collect();
         lines.push(format!(
             "{}. {title} — {url}\n   {}",
             index + 1,
@@ -442,7 +350,7 @@ pub fn merge_sources(
 
 fn is_allowed_url(url: &str) -> bool {
     host_of(url)
-        .map(|host| host_matches(&host, &ALLOWED_DOMAINS))
+        .map(|host| host_matches(&host, &allowed_domains()))
         .unwrap_or(false)
 }
 
@@ -490,6 +398,38 @@ mod tests {
         assert_eq!(sources.len(), 2);
         assert_eq!(sources[0].title, "op.gg");
         assert!(sources.iter().any(|source| source.url.contains("u.gg")));
+    }
+
+    #[test]
+    fn reads_the_results_of_every_search_engine() {
+        let expected = [(
+            "Ahri".to_string(),
+            "https://u.gg/a".to_string(),
+            "one … two".to_string(),
+        )];
+        let page = json!({ "title": "Ahri", "url": "https://u.gg/a" });
+        for (engine, list, key, snippet) in [
+            (Engine::Exa, "results", "text", json!("one … two")),
+            (Engine::Exa, "results", "summary", json!("one … two")),
+            (
+                Engine::Parallel,
+                "results",
+                "excerpts",
+                json!(["one", "two"]),
+            ),
+            (Engine::Parallel, "results", "text", json!("one … two")),
+            (Engine::Firecrawl, "data", "description", json!("one … two")),
+            (Engine::Firecrawl, "data", "markdown", json!("one … two")),
+        ] {
+            let mut result = page.clone();
+            result[key] = snippet;
+            assert_eq!(
+                engine.results(&json!({ list: [result] })),
+                expected,
+                "{engine:?} {key}"
+            );
+            assert!(engine.results(&json!({})).is_empty());
+        }
     }
 
     #[test]

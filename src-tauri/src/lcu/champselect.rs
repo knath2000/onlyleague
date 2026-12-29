@@ -1,3 +1,4 @@
+use crate::lanes::Role;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -8,7 +9,7 @@ pub struct TeamMember {
     pub cell_id: i64,
     pub champion_id: i64,
     pub champion: Option<String>,
-    pub position: String,
+    pub position: Role,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -17,7 +18,7 @@ pub struct ChampSelectState {
     pub my_cell_id: i64,
     pub my_champion_id: i64,
     pub my_champion: Option<String>,
-    pub my_role: String,
+    pub my_role: Role,
     pub my_spells: Vec<i64>,
     pub allies: Vec<TeamMember>,
     pub enemies: Vec<TeamMember>,
@@ -54,7 +55,7 @@ pub fn parse(value: &Value, champions: &HashMap<i64, String>) -> Option<ChampSel
         my_cell_id,
         my_champion_id,
         my_champion: champions.get(&my_champion_id).cloned(),
-        my_role: role_for(assigned_position).to_string(),
+        my_role: Role::from_name(assigned_position),
         my_spells: me.map(spells).unwrap_or_default(),
         allies: my_team
             .iter()
@@ -84,13 +85,12 @@ fn parse_member(member: &Value, champions: &HashMap<i64, String>) -> Option<Team
         cell_id,
         champion_id,
         champion: champions.get(&champion_id).cloned(),
-        position: role_for(
+        position: Role::from_name(
             member
                 .get("assignedPosition")
                 .and_then(Value::as_str)
                 .unwrap_or(""),
-        )
-        .to_string(),
+        ),
     })
 }
 
@@ -151,17 +151,6 @@ fn pick_completed(actions: Option<&Value>, cell_id: i64) -> bool {
     })
 }
 
-pub fn role_for(position: &str) -> &'static str {
-    match position {
-        "top" => "TOP",
-        "jungle" => "JUNGLE",
-        "middle" => "MID",
-        "bottom" => "ADC",
-        "utility" => "SUPPORT",
-        _ => "FILL",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,7 +181,7 @@ mod tests {
         assert_eq!(state.my_cell_id, 2);
         assert_eq!(state.my_champion_id, 103);
         assert_eq!(state.my_champion.as_deref(), Some("Ahri"));
-        assert_eq!(state.my_role, "MID");
+        assert_eq!(state.my_role, Role::Mid);
         assert!(state.is_locked_in);
         assert_eq!(state.my_spells, vec![4, 14]);
         assert_eq!(state.allies.len(), 5);
@@ -200,16 +189,6 @@ mod tests {
         assert_eq!(state.bans, vec![24, 90, 99, 17]);
         assert_eq!(state.allies[0].champion.as_deref(), Some("Darius"));
         assert_eq!(state.enemies[1].champion.as_deref(), Some("Lee Sin"));
-    }
-
-    #[test]
-    fn maps_all_roles() {
-        assert_eq!(role_for("top"), "TOP");
-        assert_eq!(role_for("jungle"), "JUNGLE");
-        assert_eq!(role_for("middle"), "MID");
-        assert_eq!(role_for("bottom"), "ADC");
-        assert_eq!(role_for("utility"), "SUPPORT");
-        assert_eq!(role_for(""), "FILL");
     }
 
     #[test]

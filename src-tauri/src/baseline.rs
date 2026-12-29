@@ -1,3 +1,4 @@
+use crate::lanes::{GameMode, Role};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -29,16 +30,16 @@ pub struct BaselineStats {
     pub play: i64,
 }
 
-/// Meta build for a champion/role, sourced from OP.GG and enriched with the patch.
+/// Meta build for a champion/role, sourced from u.gg or OP.GG.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MetaBaseline {
     pub champion: String,
-    pub position: String,
+    pub position: Role,
     #[serde(default)]
     pub position_source: String,
     pub patch: String,
-    pub game_mode: String,
+    pub game_mode: GameMode,
     pub starting_items: Vec<String>,
     pub boots: Vec<String>,
     pub core_items: Vec<String>,
@@ -61,4 +62,40 @@ pub enum BaselineStatus {
     Loading,
     Ready,
     Error,
+}
+
+/// Which skill to max first. Between equally levelled skills, the one finished first wins.
+pub fn skill_priority(order: &[String]) -> Vec<String> {
+    let mut counts: Vec<(String, usize, usize)> = Vec::new();
+    for (index, skill) in order.iter().enumerate() {
+        if skill == "R" {
+            continue;
+        }
+        if let Some(entry) = counts.iter_mut().find(|(name, _, _)| name == skill) {
+            entry.1 += 1;
+            entry.2 = index;
+        } else {
+            counts.push((skill.clone(), 1, index));
+        }
+    }
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)));
+    counts.into_iter().map(|(name, _, _)| name).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn priority(order: &str) -> String {
+        let order: Vec<String> = order.chars().map(|skill| skill.to_string()).collect();
+        skill_priority(&order).concat()
+    }
+
+    #[test]
+    fn skills_rank_by_points_then_by_which_is_maxed_first() {
+        assert_eq!(priority("QWEQQRQEQEREEWW"), "QEW");
+        // W is learned first, but Q is maxed first.
+        assert_eq!(priority("WQEQQRQWQWRWWEE"), "QWE");
+        assert_eq!(priority(""), "");
+    }
 }

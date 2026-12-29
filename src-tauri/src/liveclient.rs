@@ -1,3 +1,4 @@
+use crate::lanes::Role;
 use crate::lcu::champselect::ChampSelectState;
 use serde::Serialize;
 use serde_json::Value;
@@ -18,7 +19,7 @@ pub struct LivePlayer {
     pub summoner_name: String,
     pub champion_name: String,
     pub team: String,
-    pub position: String,
+    pub position: Role,
     pub level: i64,
     pub kills: i64,
     pub deaths: i64,
@@ -61,7 +62,7 @@ pub struct InGameState {
     pub my_level: i64,
     pub my_gold: f64,
     pub my_items: Vec<LiveItem>,
-    pub my_role: String,
+    pub my_role: Role,
     pub my_kills: i64,
     pub my_deaths: i64,
     pub my_assists: i64,
@@ -161,9 +162,9 @@ pub fn parse(value: &Value, draft: Option<&ChampSelectState>) -> Option<InGameSt
         .and_then(|player| player.get("position"))
         .and_then(Value::as_str)
         .filter(|position| !position.is_empty())
-        .map(role_label)
-        .or_else(|| roles.get(my_champion).cloned())
-        .unwrap_or_else(|| "FILL".to_string());
+        .map(Role::from_name)
+        .or_else(|| roles.get(my_champion).copied())
+        .unwrap_or(Role::Fill);
 
     let game_time = game
         .and_then(|data| data.get("gameTime"))
@@ -209,21 +210,21 @@ fn score(scores: Option<&Value>, key: &str) -> i64 {
         .unwrap_or(0)
 }
 
-fn draft_roles(draft: Option<&ChampSelectState>) -> HashMap<String, String> {
+fn draft_roles(draft: Option<&ChampSelectState>) -> HashMap<String, Role> {
     let mut roles = HashMap::new();
     if let Some(draft) = draft {
         for member in draft.allies.iter().chain(draft.enemies.iter()) {
             if let Some(champion) = &member.champion
                 && !champion.is_empty()
             {
-                roles.insert(champion.clone(), member.position.clone());
+                roles.insert(champion.clone(), member.position);
             }
         }
     }
     roles
 }
 
-fn parse_player(player: &Value, roles: &HashMap<String, String>) -> LivePlayer {
+fn parse_player(player: &Value, roles: &HashMap<String, Role>) -> LivePlayer {
     let champion = player
         .get("championName")
         .and_then(Value::as_str)
@@ -232,9 +233,9 @@ fn parse_player(player: &Value, roles: &HashMap<String, String>) -> LivePlayer {
     let live_position = player.get("position").and_then(Value::as_str).unwrap_or("");
 
     let position = if live_position.is_empty() {
-        roles.get(&champion).cloned().unwrap_or_default()
+        roles.get(&champion).copied().unwrap_or_default()
     } else {
-        role_label(live_position)
+        Role::from_name(live_position)
     };
 
     let scores = player.get("scores");
@@ -293,18 +294,6 @@ fn parse_items(value: Option<&Value>) -> Vec<LiveItem> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-fn role_label(position: &str) -> String {
-    match position.to_ascii_lowercase().as_str() {
-        "top" => "TOP",
-        "jungle" => "JUNGLE",
-        "middle" | "mid" => "MID",
-        "bottom" | "adc" => "ADC",
-        "utility" | "support" => "SUPPORT",
-        _ => "FILL",
-    }
-    .to_string()
 }
 
 /// Parse the cumulative `events.Events[]` list into objectives and a recent activity log.
@@ -586,7 +575,7 @@ mod tests {
         let state = parse(&live_value, Some(&draft)).unwrap();
 
         assert_eq!(state.my_champion, "Ahri");
-        assert_eq!(state.my_role, "MID");
+        assert_eq!(state.my_role, Role::Mid);
         assert_eq!(state.my_level, 9);
         assert!((state.game_time - 612.4).abs() < 1e-9);
         assert_eq!(state.my_items.len(), 3);
@@ -603,14 +592,14 @@ mod tests {
             .iter()
             .find(|player| player.champion_name == "Yasuo")
             .unwrap();
-        assert_eq!(yasuo.position, "TOP");
+        assert_eq!(yasuo.position, Role::Top);
 
         let zed = state
             .enemies
             .iter()
             .find(|player| player.champion_name == "Zed")
             .unwrap();
-        assert_eq!(zed.position, "MID");
+        assert_eq!(zed.position, Role::Mid);
         assert!(zed.is_dead);
     }
 

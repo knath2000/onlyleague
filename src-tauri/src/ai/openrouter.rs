@@ -43,7 +43,7 @@ where
                 "max_results": 5,
                 "max_uses": 2,
                 "max_total_results": 10,
-                "allowed_domains": crate::ai::research::ALLOWED_DOMAINS
+                "allowed_domains": crate::ai::research::allowed_domains()
             }
         }]);
     }
