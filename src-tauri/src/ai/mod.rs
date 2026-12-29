@@ -1,0 +1,159 @@
+pub mod claude_code;
+pub mod codex;
+pub mod oauth;
+pub mod openrouter;
+pub mod orchestrate;
+pub mod research;
+pub mod subprocess;
+
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_FOLLOW_UP: &str = "What should I buy next?";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AiSource {
+    pub title: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AiStatus {
+    #[default]
+    Idle,
+    Streaming,
+    Done,
+    Error,
+}
+
+/// A provider-agnostic chat message.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+impl ChatMessage {
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: "system".to_string(),
+            content: content.into(),
+        }
+    }
+
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: "user".to_string(),
+            content: content.into(),
+        }
+    }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: "assistant".to_string(),
+            content: content.into(),
+        }
+    }
+}
+
+/// A request handed to a provider adapter. `messages` always starts with the system
+/// message so every provider receives the same transcript.
+#[derive(Debug, Clone)]
+pub struct ChatRequest {
+    pub model: String,
+    pub messages: Vec<ChatMessage>,
+    pub max_tokens: u32,
+    pub reasoning_effort: Option<String>,
+    /// Ask the provider to use its own native web search when supported.
+    pub web: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ChatResponse {
+    pub text: String,
+    pub sources: Vec<AiSource>,
+    pub web_searches: u32,
+}
+
+/// One completed follow-up exchange.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiTurn {
+    pub question: String,
+    pub answer: String,
+    pub sources: Vec<AiSource>,
+    pub web_searches: u32,
+    pub at: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiState {
+    pub status: AiStatus,
+    pub provider: String,
+    pub style: String,
+    /// The initial build answer.
+    pub text: String,
+    pub sources: Vec<AiSource>,
+    /// Number of web searches for the initial answer.
+    pub web_searches: u32,
+    pub error: Option<String>,
+    /// Completed follow-up turns, oldest first.
+    pub turns: Vec<AiTurn>,
+    /// The follow-up currently being answered, if any.
+    pub pending_question: Option<String>,
+    /// Partial text for the in-flight follow-up.
+    pub streaming_text: String,
+}
+
+impl Default for AiState {
+    fn default() -> Self {
+        Self {
+            status: AiStatus::Idle,
+            provider: crate::settings::DEFAULT_PROVIDER.to_string(),
+            style: String::new(),
+            text: String::new(),
+            sources: Vec::new(),
+            web_searches: 0,
+            error: None,
+            turns: Vec::new(),
+            pending_question: None,
+            streaming_text: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenRouterStatus {
+    pub connected: bool,
+    pub hint: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderStatus {
+    pub available: bool,
+    pub logged_in: bool,
+    /// `cli`, `direct`, or `unavailable`.
+    pub mode: String,
+    pub hint: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchStatus {
+    pub connected: bool,
+    pub hint: String,
+}
+
+pub fn mask_key(key: &str) -> String {
+    let length = key.chars().count();
+    if length <= 10 {
+        return "connected".to_string();
+    }
+    let prefix: String = key.chars().take(7).collect();
+    let suffix: String = key.chars().skip(length - 4).collect();
+    format!("{prefix}…{suffix}")
+}

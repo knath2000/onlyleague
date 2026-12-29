@@ -1,0 +1,148 @@
+use crate::baseline_service;
+use crate::ddragon::Ddragon;
+use crate::lcu::{
+    client::LcuClient,
+    credentials::{self, Credentials},
+    events,
+};
+use crate::liveclient::LiveClient;
+use crate::state::{self, AppState, ConnectionStatus};
+use std::time::Duration;
+use tauri::{AppHandle, Manager};
+
+/// Starts the background loop that discovers the League client, polls its state, keeps the
+/// WebSocket listener alive, and follows the game through the Live Client Data API.
+pub fn start(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move { run(app).await });
+}
+
+async fn run(app: AppHandle) {
+    let mut current: Option<(Credentials, LcuClient)> = None;
+    let mut websocket: Option<tauri::async_runtime::JoinHandle<()>> = None;
+    let live = LiveClient::new().ok();
+
+    loop {
+        let mock_mode = app
+            .state::<AppState>()
+            .settings
+            .lock()
+            .expect("settings lock")
+            .mock_mode;
+
+        if mock_mode {
+            if let Some(handle) = websocket.take() {
+                handle.abort();
+            }
+            current = None;
+            crate::mock::apply(&app);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        }
+
+        let Some(credentials) = credentials::resolve() else {
+            if let Some(handle) = websocket.take() {
+                handle.abort();
+            }
+            current = None;
+            state::set_connection(&app, ConnectionStatus::WaitingForClient);
+            state::clear_session(&app);
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            continue;
+        };
+
+        let changed = current
+            .as_ref()
+            .map(|(known, _)| {
+                known.port != credentials.port || known.password != credentials.password
+            })
+            .unwrap_or(true);
+
+        if changed {
+            if let Some(handle) = websocket.take() {
+                handle.abort();
+            }
+            state::set_connection(&app, ConnectionStatus::Connecting);
+
+            match LcuClient::new(&credentials) {
+                Ok(client) => match client.phase().await {
+                    Ok(_) => {
+                        if let Ok(Some(queue_id)) = client.queue_id().await {
+                            state::set_queue_id(&app, Some(queue_id));
+                        }
+                        if let Ok(ddragon) = Ddragon::new()
+                            && let Ok(version) = ddragon.latest_version().await
+                        {
+                            let _ = ddragon.ensure_patch(&app, &version).await;
+                            state::set_patch(&app, &version);
+                        }
+                        if let Ok(summary) = client.champion_summary().await {
+                            state::set_champions(&app, &summary);
+                        }
+                        current = Some((credentials.clone(), client));
+                        state::set_connection(&app, ConnectionStatus::Connected);
+                        websocket = Some(events::spawn(&app, credentials));
+                    }
+                    Err(_) => {
+                        current = None;
+                        state::set_connection(&app, ConnectionStatus::WaitingForClient);
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        continue;
+                    }
+                },
+                Err(_) => {
+                    state::set_connection(&app, ConnectionStatus::WaitingForClient);
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    continue;
+                }
+            }
+        }
+
+        let healthy = match current.as_ref() {
+            Some((_, client)) => poll(&app, client, live.as_ref()).await,
+            None => true,
+        };
+
+        if !healthy {
+            if let Some(handle) = websocket.take() {
+                handle.abort();
+            }
+            current = None;
+            state::set_connection(&app, ConnectionStatus::Disconnected);
+            state::clear_in_game(&app);
+            state::clear_session(&app);
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            continue;
+        }
+
+        baseline_service::maybe_fetch(&app);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+async fn poll(app: &AppHandle, client: &LcuClient, live: Option<&LiveClient>) -> bool {
+    let Ok(phase) = client.phase().await else {
+        return false;
+    };
+
+    state::apply_phase(app, &phase);
+    state::set_connection(app, ConnectionStatus::Connected);
+
+    if phase == "InProgress" {
+        // The champ-select session is gone; archive the draft and follow the live game.
+        if let Some(live) = live
+            && let Ok(value) = live.all_game_data().await
+        {
+            state::apply_in_game(app, &value);
+        }
+    } else {
+        state::clear_in_game(app);
+        match client.session().await {
+            Ok(Some(value)) => state::apply_session(app, &value),
+            Ok(None) => state::clear_session(app),
+            Err(_) => {}
+        }
+    }
+
+    true
+}
