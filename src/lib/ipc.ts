@@ -176,6 +176,8 @@ export type AiState = {
   error: string | null;
   turns: AiTurn[];
   pendingQuestion: string | null;
+  /** The follow-up that stopped or failed last. */
+  failedQuestion: string | null;
   streamingText: string;
 };
 
@@ -205,7 +207,6 @@ export type Snapshot = {
   baseline: MetaBaseline | null;
   baselineStatus: BaselineStatus;
   baselineError: string | null;
-  ai: AiState;
 };
 
 export const getSettings = () => invoke<Settings>("get_settings");
@@ -224,6 +225,8 @@ export const requestBuild = (style: string, note: string) =>
 
 export const askFollowUp = (question: string) =>
   invoke<void>("ask_follow_up", { question });
+
+export const getConversation = () => invoke<AiState>("get_conversation");
 
 export const resetConversation = () => invoke<void>("reset_conversation");
 
@@ -251,89 +254,17 @@ export const getSearchStatus = () => invoke<SearchStatus>("search_status");
 export const setSearchKey = (key: string) =>
   invoke<SearchStatus>("set_search_key", { key });
 
-export const onBuildStarted = (
-  cb: (payload: { style: string; note: string; provider: string }) => void,
+/** The conversation after every change except new answer text. */
+export const onConversationChanged = (
+  cb: (conversation: AiState) => void,
 ): Promise<UnlistenFn> =>
-  listen("build-started", (e) =>
-    cb(e.payload as { style: string; note: string; provider: string }),
-  );
+  listen<AiState>("conversation-changed", (event) => cb(event.payload));
 
-export const onBuildStream = (
-  cb: (payload: { channel: string; token: string }) => void,
+/** The next piece of the answer that is being written. */
+export const onAnswerToken = (
+  cb: (token: string) => void,
 ): Promise<UnlistenFn> =>
-  listen("build-stream", (e) =>
-    cb(e.payload as { channel: string; token: string }),
-  );
-
-export const onBuildDone = (
-  cb: (payload: {
-    style: string;
-    text: string;
-    sources: AiSource[];
-    webSearches: number;
-    provider: string;
-  }) => void,
-): Promise<UnlistenFn> =>
-  listen("build-done", (e) =>
-    cb(
-      e.payload as {
-        style: string;
-        text: string;
-        sources: AiSource[];
-        webSearches: number;
-        provider: string;
-      },
-    ),
-  );
-
-export const onBuildError = (
-  cb: (payload: { style: string; message: string; provider: string }) => void,
-): Promise<UnlistenFn> =>
-  listen("build-error", (e) =>
-    cb(e.payload as { style: string; message: string; provider: string }),
-  );
-
-export const onChatStarted = (
-  cb: (payload: { question: string; provider: string }) => void,
-): Promise<UnlistenFn> =>
-  listen("chat-started", (e) =>
-    cb(e.payload as { question: string; provider: string }),
-  );
-
-export const onChatStream = (
-  cb: (payload: { channel: string; token: string }) => void,
-): Promise<UnlistenFn> =>
-  listen("chat-stream", (e) =>
-    cb(e.payload as { channel: string; token: string }),
-  );
-
-export const onChatDone = (
-  cb: (payload: {
-    question: string;
-    answer: string;
-    sources: AiSource[];
-    webSearches: number;
-    provider: string;
-  }) => void,
-): Promise<UnlistenFn> =>
-  listen("chat-done", (e) =>
-    cb(
-      e.payload as {
-        question: string;
-        answer: string;
-        sources: AiSource[];
-        webSearches: number;
-        provider: string;
-      },
-    ),
-  );
-
-export const onChatError = (
-  cb: (payload: { message: string; question: string; provider: string }) => void,
-): Promise<UnlistenFn> =>
-  listen("chat-error", (e) =>
-    cb(e.payload as { message: string; question: string; provider: string }),
-  );
+  listen<string>("answer-token", (event) => cb(event.payload));
 
 export const hidePanel = () => invoke<void>("hide_panel");
 

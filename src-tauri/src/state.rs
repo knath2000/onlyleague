@@ -1,4 +1,3 @@
-use crate::ai::AiState;
 use crate::ai::conversation::{self, Conversation};
 use crate::baseline::{BaselineStatus, MetaBaseline};
 use crate::lcu::champselect::ChampSelectState;
@@ -27,7 +26,6 @@ pub struct Snapshot {
     pub baseline: Option<MetaBaseline>,
     pub baseline_status: BaselineStatus,
     pub baseline_error: Option<String>,
-    pub ai: AiState,
 }
 
 impl AppState {
@@ -42,7 +40,6 @@ impl AppState {
             baseline: lcu.baseline.clone(),
             baseline_status: lcu.baseline_status,
             baseline_error: lcu.baseline_error.clone(),
-            ai: self.conversation.snapshot(),
         }
     }
 }

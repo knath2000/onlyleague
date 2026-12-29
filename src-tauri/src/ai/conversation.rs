@@ -8,9 +8,8 @@ use crate::ai::{
 };
 use crate::cache;
 use crate::settings::Settings;
-use crate::state::{self, AppState};
+use crate::state::AppState;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -20,7 +19,6 @@ use tauri::{AppHandle, Emitter, Manager};
 
 const MAX_TOKENS: u32 = 6000;
 const REASONING_EFFORT: &str = "high";
-const STOPPED: &str = "Stopped.";
 
 /// Ask for a build. Starts a new conversation.
 pub fn ask(app: &AppHandle, style: String, note: String) -> Result<(), String> {
@@ -38,19 +36,21 @@ pub fn follow_up(app: &AppHandle, question: String) -> Result<(), String> {
 
 /// Stop the current request. Text already written for a first build stays visible.
 pub fn stop(app: &AppHandle) {
-    let stopped = conversation(app).stop(|ai| {
-        let question = Question::current(ai);
-        ai.fail(STOPPED);
-        question.emit_error(app, ai.provider, STOPPED);
+    conversation(app).stop(|ai| {
+        ai.fail("Stopped.");
+        publish(app, ai);
     });
-    if stopped {
-        state::emit(app);
-    }
 }
 
-/// Stop any running request and forget the conversation. The caller refreshes the panel.
+/// Stop any running request and forget the conversation.
 pub fn reset(app: &AppHandle) {
-    conversation(app).clear();
+    conversation(app).clear(|ai| publish(app, ai));
+}
+
+/// Send the conversation to the panel. Call this while it is locked, so that the panel gets
+/// every change and every piece of text in the order they happened.
+fn publish(app: &AppHandle, ai: &AiState) {
+    let _ = app.emit("conversation-changed", ai);
 }
 
 fn conversation(app: &AppHandle) -> &Conversation {
@@ -92,7 +92,6 @@ impl Conversation {
             return Err("A request is already streaming.".to_string());
         }
         let result = update(&mut inner.ai)?;
-        inner.ai.status = AiStatus::Streaming;
         let cancel = Arc::new(AtomicBool::new(false));
         inner.request = Some(Request {
             cancel: cancel.clone(),
@@ -121,20 +120,19 @@ impl Conversation {
     }
 
     /// Stop the running request, if there is one, and record it with `update`.
-    fn stop(&self, update: impl FnOnce(&mut AiState)) -> bool {
+    fn stop(&self, update: impl FnOnce(&mut AiState)) {
         let mut inner = self.lock();
-        if inner.ai.status != AiStatus::Streaming {
-            return false;
+        if inner.ai.status == AiStatus::Streaming {
+            inner.abort();
+            update(&mut inner.ai);
         }
-        inner.abort();
-        update(&mut inner.ai);
-        true
     }
 
-    fn clear(&self) {
+    fn clear(&self, then: impl FnOnce(&AiState)) {
         let mut inner = self.lock();
         inner.abort();
         inner.ai = AiState::default();
+        then(&inner.ai);
     }
 }
 
@@ -150,26 +148,12 @@ impl Inner {
 }
 
 /// The two kinds of request. They differ in what is sent and where the answer goes.
-#[derive(Clone)]
 enum Question {
     Build { style: String, note: String },
     FollowUp { question: String },
 }
 
 impl Question {
-    /// The question that is being answered right now.
-    fn current(ai: &AiState) -> Self {
-        match &ai.pending_question {
-            Some(question) => Self::FollowUp {
-                question: question.clone(),
-            },
-            None => Self::Build {
-                style: ai.style.clone(),
-                note: ai.note.clone(),
-            },
-        }
-    }
-
     /// Put the question into the conversation. Returns the history it builds on.
     fn begin(&self, ai: &mut AiState, provider: Provider) -> Result<AiState, String> {
         match self {
@@ -189,8 +173,10 @@ impl Question {
                 ai.pending_question = Some(question.clone());
                 ai.streaming_text.clear();
                 ai.error = None;
+                ai.failed_question = None;
             }
         }
+        ai.status = AiStatus::Streaming;
         Ok(ai.clone())
     }
 
@@ -249,30 +235,6 @@ impl Question {
             question,
         )
     }
-
-    fn emit(&self, app: &AppHandle, build: &str, chat: &str, mut payload: Value) {
-        let event = match self {
-            Self::Build { style, note } => {
-                payload["style"] = json!(style);
-                payload["note"] = json!(note);
-                build
-            }
-            Self::FollowUp { question } => {
-                payload["question"] = json!(question);
-                chat
-            }
-        };
-        let _ = app.emit(event, payload);
-    }
-
-    fn emit_error(&self, app: &AppHandle, provider: Provider, message: &str) {
-        self.emit(
-            app,
-            "build-error",
-            "chat-error",
-            json!({ "message": message, "provider": provider }),
-        );
-    }
 }
 
 /// A question together with everything needed to answer it.
@@ -304,15 +266,9 @@ fn start(app: &AppHandle, question: Question) -> Result<(), String> {
     let conversation = conversation(app);
     let (cancel, history) = conversation.begin(|ai| {
         let history = question.begin(ai, provider)?;
-        question.emit(
-            app,
-            "build-started",
-            "chat-started",
-            json!({ "provider": provider }),
-        );
+        publish(app, ai);
         Ok(history)
     })?;
-    state::emit(app);
     eprintln!(
         "[onlyleague] AI request start: provider={} model={}",
         provider.as_str(),
@@ -333,32 +289,16 @@ fn start(app: &AppHandle, question: Question) -> Result<(), String> {
 
 async fn run(app: AppHandle, job: Job, cancel: Arc<AtomicBool>) {
     let result = answer(&app, &job, &cancel).await;
-    let provider = job.settings.provider;
-    let current = conversation(&app).update(&cancel, |ai| match result {
-        Ok(answer) => {
-            job.question.emit(
-                &app,
-                "build-done",
-                "chat-done",
-                json!({
-                    "text": answer.text,
-                    "answer": answer.text,
-                    "sources": answer.sources,
-                    "webSearches": answer.web_searches,
-                    "provider": provider
-                }),
-            );
-            job.question.finish(ai, answer);
+    conversation(&app).update(&cancel, |ai| {
+        match result {
+            Ok(answer) => job.question.finish(ai, answer),
+            Err(error) => {
+                eprintln!("[onlyleague] AI request failed: {error}");
+                ai.fail(&error);
+            }
         }
-        Err(error) => {
-            eprintln!("[onlyleague] AI request failed: {error}");
-            ai.fail(&error);
-            job.question.emit_error(&app, provider, &error);
-        }
+        publish(&app, ai);
     });
-    if current {
-        state::emit(&app);
-    }
 }
 
 /// Research the question, send it and collect the answer with all its sources.
@@ -400,7 +340,7 @@ async fn answer(
         reasoning_effort: Some(REASONING_EFFORT.to_string()),
         web: research.native,
     };
-    let on_content = stream_to(app, &job.question, cancel);
+    let on_content = stream_to(app, cancel);
     let mut answer = settings
         .provider
         .stream(settings, &request, cancel.clone(), on_content)
@@ -428,21 +368,13 @@ async fn answer(
 }
 
 /// Forward answer text to the panel until the request is stopped.
-fn stream_to(
-    app: &AppHandle,
-    question: &Question,
-    cancel: &Arc<AtomicBool>,
-) -> impl FnMut(&str) + Send + 'static {
+fn stream_to(app: &AppHandle, cancel: &Arc<AtomicBool>) -> impl FnMut(&str) + Send + 'static {
     let app = app.clone();
     let cancel = cancel.clone();
-    let event = match question {
-        Question::Build { .. } => "build-stream",
-        Question::FollowUp { .. } => "chat-stream",
-    };
     move |token| {
         conversation(&app).update(&cancel, |ai| {
             ai.streaming_text.push_str(token);
-            let _ = app.emit(event, json!({ "channel": "content", "token": token }));
+            let _ = app.emit("answer-token", token);
         });
     }
 }
@@ -521,8 +453,8 @@ mod tests {
     fn a_stopped_request_cannot_write_into_the_next_one() {
         let conversation = Conversation::default();
         let old = begin(&conversation, &build("")).unwrap();
-        assert!(conversation.stop(|ai| ai.fail(STOPPED)));
-        assert!(!conversation.stop(|ai| ai.fail(STOPPED)));
+        conversation.stop(|ai| ai.fail("Stopped."));
+        conversation.stop(|_| panic!("nothing is running any more"));
         let new = begin(&conversation, &build("")).unwrap();
 
         assert!(!conversation.update(&old, |ai| ai.streaming_text.push_str("old")));
@@ -534,7 +466,7 @@ mod tests {
     fn a_reset_forgets_everything_and_silences_the_request() {
         let conversation = Conversation::default();
         let cancel = begin(&conversation, &build("vs 3 tanks")).unwrap();
-        conversation.clear();
+        conversation.clear(|ai| assert_eq!(ai.status, AiStatus::Idle));
         assert!(!conversation.update(&cancel, |ai| ai.text.push_str("late")));
         let ai = conversation.snapshot();
         assert_eq!(ai.status, AiStatus::Idle);
@@ -546,7 +478,7 @@ mod tests {
         let conversation = Conversation::default();
         let cancel = begin(&conversation, &build("vs 3 tanks")).unwrap();
         conversation.update(&cancel, |ai| ai.streaming_text.push_str("Build: Liandry"));
-        conversation.stop(|ai| ai.fail(STOPPED));
+        conversation.stop(|ai| ai.fail("Stopped."));
 
         let ai = conversation.snapshot();
         assert_eq!(ai.streaming_text, "Build: Liandry");
@@ -578,5 +510,9 @@ mod tests {
         assert_eq!(ai.turns[0].answer, "Because");
         assert_eq!(ai.error.as_deref(), Some("offline"));
         assert!(ai.streaming_text.is_empty() && ai.pending_question.is_none());
+        assert_eq!(ai.failed_question.as_deref(), Some("and boots?"));
+
+        begin(&conversation, &follow_up("and boots?")).unwrap();
+        assert!(conversation.snapshot().failed_question.is_none());
     }
 }

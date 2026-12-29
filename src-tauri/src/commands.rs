@@ -1,4 +1,4 @@
-use crate::ai::conversation;
+use crate::ai::{AiState, conversation};
 use crate::keychain::{self, KeyStatus};
 use crate::settings::{self, Settings};
 use crate::state::{self, AppState};
@@ -78,9 +78,13 @@ pub fn ask_follow_up(app: AppHandle, question: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn get_conversation(state: State<'_, AppState>) -> AiState {
+    state.conversation.snapshot()
+}
+
+#[tauri::command]
 pub fn reset_conversation(app: AppHandle) {
     conversation::reset(&app);
-    state::emit(&app);
 }
 
 #[tauri::command]

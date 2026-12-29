@@ -40,6 +40,7 @@ pub fn run() {
             commands::set_openrouter_key,
             commands::request_build,
             commands::ask_follow_up,
+            commands::get_conversation,
             commands::reset_conversation,
             commands::cancel_ai,
             commands::codex_status,

@@ -148,6 +148,8 @@ pub struct AiState {
     pub turns: Vec<AiTurn>,
     /// The follow-up currently being answered, if any.
     pub pending_question: Option<String>,
+    /// The follow-up that stopped or failed last, so Retry can send it again.
+    pub failed_question: Option<String>,
     /// Partial text for the in-flight answer. Kept when an initial build stops or fails.
     pub streaming_text: String,
 }
@@ -165,6 +167,7 @@ impl Default for AiState {
             error: None,
             turns: Vec::new(),
             pending_question: None,
+            failed_question: None,
             streaming_text: String::new(),
         }
     }
@@ -174,7 +177,8 @@ impl AiState {
     /// Record a failed or stopped request. A follow-up's partial answer is dropped; a first
     /// build keeps its partial text in `streaming_text`.
     fn fail(&mut self, message: &str) {
-        if self.pending_question.take().is_some() {
+        self.failed_question = self.pending_question.take();
+        if self.failed_question.is_some() {
             self.streaming_text.clear();
         }
         self.status = AiStatus::Error;

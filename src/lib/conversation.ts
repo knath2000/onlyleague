@@ -1,0 +1,39 @@
+import { useEffect, useState } from "react";
+import {
+  getConversation,
+  onAnswerToken,
+  onConversationChanged,
+  type AiState,
+} from "./ipc";
+
+/** Follow the conversation, which the backend owns. */
+export function useConversation(): AiState | null {
+  const [conversation, setConversation] = useState<AiState | null>(null);
+
+  useEffect(() => {
+    const subscriptions = [
+      onConversationChanged(setConversation),
+      onAnswerToken((token) =>
+        setConversation(
+          (current) =>
+            current && {
+              ...current,
+              streamingText: current.streamingText + token,
+            },
+        ),
+      ),
+    ];
+    // Listen first, so no change is missed. Anything already received is newer than this.
+    Promise.all(subscriptions)
+      .then(getConversation)
+      .then((loaded) => setConversation((current) => current ?? loaded))
+      .catch(console.error);
+    return () => {
+      subscriptions.forEach((subscription) =>
+        subscription.then((unlisten) => unlisten()),
+      );
+    };
+  }, []);
+
+  return conversation;
+}
