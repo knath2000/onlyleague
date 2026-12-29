@@ -388,3 +388,23 @@ the current patch with at least 1,000 games. Do not work around the sites' block
 **Consequences:** The same question took 6 to 11 seconds in three runs, with the same items and both
 sites cited; a question that needs the web took about 19. The player's Claude Code customizations
 no longer affect answers. Requires a Claude Code version with `--safe-mode`.
+
+---
+
+## ADR-022 — Both teams and the game state decide the advice
+
+**Status:** accepted · 2026-12-29
+
+**Context:** In a real game Claude gave a good build but never mentioned the player's own team, and
+the follow-up prompt did not mention teams at all. Asking what the current gold buys made Claude
+search the web for prices, which took 20 to 30 seconds.
+
+**Decision:** One block of instructions, `WEIGH_THE_GAME`, goes into the first prompt and every
+follow-up for all providers. The sites' builds are the starting point; the enemy team, the player's
+team and the live state decide what changes, and the answer says why. The prompt includes the
+patch's shop, so prices and components need no search. Saved draft answers also depend on the
+allies and on `PROMPT_VERSION`.
+
+**Consequences:** About 4,000 more tokens per question. In replays of that game, the next item
+changed with the fed enemy, and Claude answered in 11 to 15 seconds without searching. Raise
+`PROMPT_VERSION` when the instructions change.

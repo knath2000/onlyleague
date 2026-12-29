@@ -67,68 +67,71 @@ fn patch_names(patch: &str) -> String {
     }
 }
 
+/// How every answer has to be reached, for a first build and for each question after it.
+const WEIGH_THE_GAME: &str = "\
+Let both teams and the current game decide your advice. Before answering, weigh:
+- Enemy team: physical and magic damage, crowd control, healing, tanks, burst, and who is ahead by \
+KDA, level and items. A fed enemy matters more than the lane opponent.
+- Player's team: who already brings engage, frontline, crowd control and each damage type, what is \
+missing, and which allies are ahead and worth playing around.
+- Game state, once `inGame` is present: gold, owned items, game time, who is dead, and objectives. \
+Never suggest buying an owned item again. Say what the current gold buys now, and check the sum. Runes cannot be \
+changed any more, so give them one short line at most.
+The sites' builds in `baseline` and `secondBaseline` are the starting point (`source` names the \
+site); prefer their real item names, and let the facts above and the requested style decide what \
+changes. If you leave the order the sites favor, say what they favor and why this game differs. \
+If enemies heal a lot, suggest anti-heal that this champion can really apply to them: Thornmail \
+only works on enemies who attack the player.
+If the user message has a `Shop` list, it is the complete shop for this patch: recommend only \
+items from it, take prices and components from it, and do not search the web for them.
+Boots do not count when you number items; keep the same numbering throughout. Cite a page only for \
+what it says.";
+
+const REPLY: &str = "Cite the sources you rely on as [domain](url). Reply in plain text (no JSON, \
+                     no code fences). Do not mention that you are an AI.";
+
 fn initial_system(patch: &str, rule: SearchRule) -> String {
-    if patch == "unknown" {
-        "You are OnlyLeague, a concise League of Legends build coach. \
-         Analyze both team compositions, the player's champion, and their assigned role. \
-         The current patch is unknown: use the web search tool to establish the current patch \
-         before recommending items or runes, and state which patch you used. Do not rely on \
-         builds from older patches. Use the provided meta baseline (its `source` field names \
-         the site it came from) as the starting point and prefer its real item names; adjust \
-         only when the requested style, enemy threats, \
-         or live game state justify it. For web verification, prefer u.gg and mobalytics.gg and \
-         include both in your search query; use OP.GG, LoLalytics, MetaSRC, and Riot/wiki pages \
-         only as fallback. Cite the sources you rely on as [domain](url). Reply \
-         in plain text (no JSON, no code fences) and keep it under 220 words. Structure the \
-         answer as: Build, Why, Skills/Runes, Pivots. Do not mention that you are an AI; just \
-         give the build plan."
+    let patch_rule = if patch == "unknown" {
+        "The current patch is unknown: use the web search tool to establish it before recommending \
+         items or runes, and state which patch you used. Do not rely on builds from older patches."
             .to_string()
     } else {
-        let names = patch_names(patch);
-        let search = rule.text();
         format!(
-            "You are OnlyLeague, a concise League of Legends build coach. \
-             Analyze both team compositions, the player's champion, and their assigned role. \
-             {names} Every recommendation must be valid on this patch; \
-             treat builds, items, and runes from older patches as outdated. If a web source \
-             references a different patch, do not copy it; verify against this patch. Include \
-             the patch number in web-search queries. Use the provided meta baseline (its \
-             `source` field names the site it came from) as the starting point and prefer its \
-             real item names; adjust only when the requested \
-             style, enemy threats, or live game state justify it. For web verification, prefer \
-             u.gg and mobalytics.gg and include both in your search query; use OP.GG, \
-             LoLalytics, MetaSRC, and Riot/wiki pages only as fallback. {search} Cite the sources you rely on as [domain](url). Reply \
-             in plain text (no JSON, no code fences) and keep it under 220 words. Structure \
-             the answer as: Build, Why, Skills/Runes, Pivots. Do not mention that you are an \
-             AI; just give the build plan."
+            "{} Every recommendation must be valid on this patch; treat builds, items, and runes \
+             from older patches as outdated. If a web source references a different patch, do not \
+             copy it; verify against this patch. Include the patch number in web-search queries. {}",
+            patch_names(patch),
+            rule.text()
         )
-    }
+    };
+    format!(
+        "You are OnlyLeague, a concise League of Legends build coach. {patch_rule} For web \
+         verification, prefer u.gg and mobalytics.gg and include both in your search query; use \
+         OP.GG, LoLalytics, MetaSRC, and Riot/wiki pages only as fallback.\n\n{WEIGH_THE_GAME}\n\n\
+         Structure the answer as: Build, Why, Skills/Runes, Pivots. Why must name at least one ally \
+         and one enemy that shaped the build and how, or say that the standard build already fits \
+         both teams. Keep the whole answer under 220 words. {REPLY}"
+    )
 }
 
 fn follow_up_system(patch: &str) -> String {
-    if patch == "unknown" {
-        "You are OnlyLeague, a concise League of Legends build coach continuing a build \
-         consultation. The final user message contains the current game state and a follow-up \
-         question; always base your answer on that live state and treat earlier answers as \
-         potentially stale. Establish the current patch with web search if it is unknown. \
-         Prefer u.gg and mobalytics.gg for web verification and include both in your query; \
-         use other sites only as fallback. Answer the follow-up directly in under 160 words; \
-         do not repeat the whole build unless asked. Cite web sources as [domain](url). Reply \
-         in plain text (no JSON, no code fences)."
-            .to_string()
+    let patch_rule = if patch == "unknown" {
+        "Establish the current patch with web search.".to_string()
     } else {
-        let names = patch_names(patch);
-        format!(
-            "You are OnlyLeague, a concise League of Legends build coach continuing a build \
-             consultation. {names} The final user message contains the current game \
-             state and a follow-up question; always base your answer on that live state and \
-             treat earlier answers as potentially stale. Answer the follow-up directly in under \
-             160 words; do not repeat the whole build unless asked. Search the web only when \
-             current item or patch data is needed; prefer u.gg and mobalytics.gg and include \
-             both in your query, using other sites only as fallback. Cite sources as \
-             [domain](url). Reply in plain text (no JSON, no code fences)."
-        )
-    }
+        patch_names(patch)
+    };
+    format!(
+        "You are OnlyLeague, a concise League of Legends build coach continuing a build \
+         consultation. {patch_rule} The final user message contains the current game state and a \
+         follow-up question; always base your answer on that live state and treat earlier answers \
+         as potentially stale. Search the web only when current item or patch data is needed; \
+         prefer u.gg and mobalytics.gg and include both in your query, using other sites only as \
+         fallback.\n\n{WEIGH_THE_GAME}\n\n\
+         Answer the question first, in under 160 words, then tie it to the ally, enemy or game \
+         facts that decide it. If the game has moved on since an earlier answer, say what changed. \
+         Do not repeat the whole build unless asked. A simple factual question gets a short answer \
+         without a team analysis. {REPLY}"
+    )
 }
 
 /// The first question about a game.
@@ -145,6 +148,7 @@ pub fn first_messages(
         user.push_str("\n\n");
         user.push_str(research_block);
     }
+    let user = with_shop(user, context);
     vec![
         ChatMessage::system(initial_system(&context.patch, rule)),
         ChatMessage::user(user),
@@ -209,8 +213,16 @@ pub fn follow_up_messages(
         user.push_str("\n\n");
         user.push_str(research_block);
     }
-    messages.push(ChatMessage::user(user));
+    messages.push(ChatMessage::user(with_shop(user, context)));
     messages
+}
+
+/// Put the shop in front, so that the question stays at the end.
+fn with_shop(user: String, context: &Context) -> String {
+    match &context.shop {
+        Some(shop) => format!("Shop (item, full price = components):\n{shop}\n\n{user}"),
+        None => user,
+    }
 }
 
 fn pretty(value: &Value) -> String {
@@ -239,6 +251,9 @@ pub fn research_query(
     query
 }
 
+/// Raise this when the instructions change, so that answers to the old ones are not shown.
+const PROMPT_VERSION: u32 = 2;
+
 /// Everything that can change the answer has to be part of the key.
 pub fn cache_key(
     context: &Context,
@@ -248,18 +263,23 @@ pub fn cache_key(
     style: &str,
     note: &str,
 ) -> String {
-    let mut enemy_list = context.enemies.clone();
-    enemy_list.sort();
+    let team = |champions: &[String]| {
+        let mut champions = champions.to_vec();
+        champions.sort();
+        champions.join(",")
+    };
     let mut hasher = DefaultHasher::new();
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "{PROMPT_VERSION}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         context.patch,
         context.game_mode,
         context.champion,
         context.role,
         style,
         note.trim(),
-        enemy_list.join(","),
+        team(&context.allies),
+        team(&context.enemies),
+        context.has_two_sources,
         context.phase,
         provider.as_str(),
         model,
@@ -283,8 +303,10 @@ mod tests {
             role: "MID".to_string(),
             game_mode: "ranked".to_string(),
             phase: "ChampSelect".to_string(),
+            allies: vec!["Ahri".to_string(), "Vi".to_string()],
             enemies: vec!["Zed".to_string()],
             has_two_sources: false,
+            shop: None,
             state: json!({ "champion": "Ahri", "gameTime": 842, "gold": 1450 }),
         }
     }
@@ -366,11 +388,47 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_answer_is_only_reused_for_the_same_teams() {
+        let key = |context: &Context| cache_key(context, Provider::ClaudeCode, "", "auto", "", "");
+        let first = context();
+        let mut other = context();
+        other.allies.reverse();
+        assert_eq!(key(&first), key(&other));
+        other.allies.push("Malphite".to_string());
+        assert_ne!(key(&first), key(&other));
+    }
+
+    #[test]
+    fn every_answer_weighs_both_teams_and_the_game() {
+        for patch in ["unknown", "16.24.1"] {
+            for system in [
+                initial_system(patch, SearchRule::OnlyIfNeeded),
+                follow_up_system(patch),
+            ] {
+                assert!(system.contains(WEIGH_THE_GAME));
+            }
+        }
+    }
+
+    #[test]
+    fn the_shop_comes_before_the_question() {
+        let mut context = context();
+        context.shop = Some("Kindlegem 800".to_string());
+        let first = first_messages(&context, "", "why?", "", SearchRule::Verify);
+        let next = follow_up_messages(&ai_with_turns(1), 12, &context, "why?", "");
+        for messages in [first, next] {
+            let user = &messages.last().unwrap().content;
+            assert!(user.starts_with("Shop") && user.contains("Kindlegem 800"));
+            assert!(user.ends_with("why?"));
+        }
+    }
+
+    #[test]
     fn prompt_does_not_name_the_wrong_baseline_source() {
         for patch in ["unknown", "16.23.1"] {
             let prompt = initial_system(patch, SearchRule::Verify);
             assert!(!prompt.contains("OP.GG meta baseline"));
-            assert!(prompt.contains("`source` field"));
+            assert!(prompt.contains("`source` names the site"));
         }
     }
 

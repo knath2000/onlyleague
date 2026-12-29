@@ -353,6 +353,8 @@ OpenRouter:
 Codex:
 
 - `auto` uses the Codex CLI if found, else `~/.codex/auth.json`.
+- Codex may first say what it is about to do. Only its last message (CLI) or the messages not
+  marked `commentary` (direct) are shown.
 - `cli` runs `codex exec --json --sandbox read-only ...`; `OPENAI_API_KEY`/`CODEX_API_KEY` are
   removed from the child environment so the login is used.
 - `direct` sends a streamed Responses request to `chatgpt.com/backend-api/codex/responses` with
@@ -407,6 +409,13 @@ type GameContext = {
   } | null;
 };
 ```
+
+In both baselines `fourthItems`/`fifthItems` are sent as `nextAfterCore`/`laterItems`, because u.gg
+counts boots as an item slot and OP.GG does not. The user message starts with the `Shop`: every item
+that can be bought on the map, with price and components, from the cached Data Dragon files
+(`ddragon::shop`). It is left out for modes with their own shop.
+
+`WEIGH_THE_GAME` in `prompt.rs` is part of the first prompt and of every follow-up (ADR-022).
 
 The user message starts with `Current patch: <patch>` — resolved from the live/Data Dragon
 patch, then the baseline patch, else `unknown` — followed by `Current game context (JSON)` and

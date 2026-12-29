@@ -1,3 +1,4 @@
+use crate::baseline::MetaBaseline;
 use crate::lanes::{GameMode, Role};
 use crate::lcu::game::LcuState;
 use crate::liveclient::{InGameState, LivePlayer};
@@ -15,9 +16,12 @@ pub struct Context {
     pub role: String,
     pub game_mode: String,
     pub phase: String,
+    pub allies: Vec<String>,
     pub enemies: Vec<String>,
     /// Two sites' builds for this patch are part of `state`, so the web has little to add.
     pub has_two_sources: bool,
+    /// Every item with its price and parts, when the patch files are there.
+    pub shop: Option<String>,
     /// Everything known about the game, sent as JSON.
     pub state: Value,
 }
@@ -110,10 +114,10 @@ pub fn gather(lcu: &LcuState) -> Result<Context, String> {
         "phase": phase.clone(),
         "champion": champion.clone(),
         "role": role.clone(),
-        "allies": allies,
+        "allies": allies.clone(),
         "enemies": enemies.clone(),
-        "baseline": baseline,
-        "secondBaseline": lcu.second_baseline,
+        "baseline": baseline.as_ref().map(baseline_json),
+        "secondBaseline": lcu.second_baseline.as_ref().map(baseline_json),
         "inGame": in_game_context,
     });
 
@@ -124,8 +128,10 @@ pub fn gather(lcu: &LcuState) -> Result<Context, String> {
         role,
         game_mode,
         phase,
+        allies,
         enemies,
         has_two_sources,
+        shop: None,
         state,
     })
 }
@@ -139,6 +145,23 @@ fn has_two_sources(lcu: &LcuState, patch: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// u.gg counts boots as one of the first items and OP.GG does not, so "fourth" and "fifth" would
+/// mean different things to the AI.
+fn baseline_json(baseline: &MetaBaseline) -> Value {
+    let mut value = json!(baseline);
+    if let Some(fields) = value.as_object_mut() {
+        for (from, to) in [
+            ("fourthItems", "nextAfterCore"),
+            ("fifthItems", "laterItems"),
+        ] {
+            if let Some(items) = fields.remove(from) {
+                fields.insert(to.to_string(), items);
+            }
+        }
+    }
+    value
 }
 
 fn game_context(game: &InGameState) -> Value {
@@ -232,6 +255,15 @@ mod tests {
         let live = gather(&lcu).unwrap();
         assert_eq!(live.enemies.len(), 5);
         assert!(live.state["inGame"]["gold"].is_number());
+    }
+
+    #[test]
+    fn the_ai_gets_item_slots_without_numbers() {
+        let baseline = crate::mock::baseline_fixture();
+        let value = baseline_json(&baseline);
+        assert_eq!(value["nextAfterCore"], json!(baseline.fourth_items));
+        assert_eq!(value["laterItems"], json!(baseline.fifth_items));
+        assert!(value.get("fourthItems").is_none() && value.get("fifthItems").is_none());
     }
 
     #[test]

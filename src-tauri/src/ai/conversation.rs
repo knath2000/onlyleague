@@ -8,6 +8,7 @@ use crate::ai::{
     AiSource, AiState, AiStatus, AiTurn, ChatMessage, ChatRequest, ChatResponse, prompt, research,
 };
 use crate::cache;
+use crate::ddragon;
 use crate::settings::Settings;
 use crate::state::AppState;
 use serde::{Deserialize, Serialize};
@@ -263,7 +264,8 @@ fn start(app: &AppHandle, question: Question) -> Result<(), String> {
     let settings = app_state.settings.lock().expect("settings lock").clone();
     let provider = settings.provider;
     provider.ensure_ready(&settings)?;
-    let context = context::gather(&app_state.lcu.lock().expect("lcu lock"))?;
+    let mut context = context::gather(&app_state.lcu.lock().expect("lcu lock"))?;
+    context.shop = ddragon::shop(app, &context.patch, &context.game_mode);
     let cache_path = cache_path(app, &question, &settings, &context);
 
     let conversation = conversation(app);

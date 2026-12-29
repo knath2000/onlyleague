@@ -136,6 +136,55 @@ impl Ddragon {
     }
 }
 
+/// The shop of a patch as short text, from the files a baseline already downloaded. `None` for
+/// modes with a shop of their own.
+pub fn shop(app: &AppHandle, version: &str, game_mode: &str) -> Option<String> {
+    let map = match game_mode.to_ascii_uppercase().as_str() {
+        "ARAM" => "12",
+        "RANKED" | "FLEX" | "CLASSIC" | "PRACTICETOOL" => "11",
+        _ => return None,
+    };
+    let path = cache::dir(app)
+        .ok()?
+        .join("ddragon")
+        .join(version)
+        .join("item.json");
+    let shop = shop_text(&read_json(&path).ok()?, map);
+    (!shop.is_empty()).then_some(shop)
+}
+
+/// One line per item: name, full price and what it is built from.
+fn shop_text(items: &Value, map: &str) -> String {
+    let Some(entries) = items.get("data").and_then(Value::as_object) else {
+        return String::new();
+    };
+    let mut lines: Vec<String> = entries
+        .iter()
+        // Longer ids are copies for special modes, with other prices.
+        .filter(|(id, item)| {
+            id.len() == 4 && item["maps"][map] == true && item["gold"]["purchasable"] == true
+        })
+        .filter_map(|(_, item)| {
+            let name = item["name"].as_str()?;
+            let price = item["gold"]["total"].as_i64().filter(|price| *price > 0)?;
+            let parts: Vec<&str> = item["from"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|id| entries.get(id.as_str()?)?["name"].as_str())
+                .collect();
+            Some(if parts.is_empty() {
+                format!("{name} {price}")
+            } else {
+                format!("{name} {price} = {}", parts.join(" + "))
+            })
+        })
+        .collect();
+    lines.sort();
+    lines.dedup();
+    lines.join("\n")
+}
+
 fn read_json(path: &std::path::Path) -> Result<Value, String> {
     let raw = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
     serde_json::from_str(&raw).map_err(|error| error.to_string())
@@ -219,4 +268,34 @@ fn build_patch_data(champions: &Value, items: &Value, runes: &Value) -> PatchDat
     }
 
     data
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_shop_lists_what_can_be_bought_on_the_map() {
+        let item = |name: &str, total: i64, from: &[&str], purchasable: bool, map: &str| {
+            json!({
+                "name": name,
+                "from": from,
+                "gold": { "total": total, "purchasable": purchasable },
+                "maps": { map: true }
+            })
+        };
+        let items = json!({ "data": {
+            "1028": item("Ruby Crystal", 400, &[], true, "11"),
+            "3067": item("Kindlegem", 800, &["1028"], true, "11"),
+            "3040": item("Seraph's Embrace", 2900, &[], false, "11"),
+            "3112": item("Guardian's Orb", 950, &[], true, "12"),
+            "323067": item("Kindlegem", 900, &["1028"], true, "11"),
+        }});
+        assert_eq!(
+            shop_text(&items, "11"),
+            "Kindlegem 800 = Ruby Crystal\nRuby Crystal 400"
+        );
+        assert_eq!(shop_text(&items, "12"), "Guardian's Orb 950");
+    }
 }

@@ -302,7 +302,7 @@ suggests a pivot when the enemy stacks a resistance; no performance impact on th
   `live_opgg_smoke` and `live_primary_position_smoke` (OP.GG MCP + DSL/normalization),
   `live_stream_smoke` (OpenRouter auth/SSE/reasoning), `live_web_search_smoke` (DeepSeek
   server-tool search), `live_gemini_web_search_smoke`, and `live_minimax_web_search_smoke`.
-- **Offline suite** (`pnpm check`, 2026-12-29): 87 Rust tests pass with 9 live tests ignored, and 9
+- **Offline suite** (`pnpm check`, 2026-12-29): 94 Rust tests pass with 9 live tests ignored, and 9
   interface tests pass; type check, formatting and Clippy are clean. The Rust tests replay whole
   matches (`lcu/game.rs`); the interface tests cover the chat, Stop and Retry (`App.test.tsx`).
 - **Manual integration:** run against a live client in Practice Tool / blind pick.

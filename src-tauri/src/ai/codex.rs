@@ -202,7 +202,7 @@ where
 
     let mut answer = ChatResponse::default();
     let exit = CLI.run(&mut command, cancel, |event| {
-        apply_cli_event(event, &mut answer, on_content)
+        apply_cli_event(event, &mut answer)
     })?;
     if !exit.status.success() {
         return Err(format!(
@@ -213,15 +213,13 @@ where
     if answer.text.trim().is_empty() {
         return Err(format!("Codex CLI returned no answer. {}", exit.stderr));
     }
+    on_content(&answer.text);
     answer.sources = research::extract_sources(&answer.text);
     Ok(answer)
 }
 
-fn apply_cli_event(
-    value: &Value,
-    answer: &mut ChatResponse,
-    on_content: &mut impl FnMut(&str),
-) -> Result<(), String> {
+/// Codex may first say what it is about to do. Only its last message is the answer.
+fn apply_cli_event(value: &Value, answer: &mut ChatResponse) -> Result<(), String> {
     let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
     match kind {
         "item.completed" => {
@@ -231,8 +229,7 @@ fn apply_cli_event(
                 if let Some(message) = item.get("text").and_then(Value::as_str)
                     && !message.is_empty()
                 {
-                    answer.text.push_str(message);
-                    on_content(message);
+                    answer.text = message.to_string();
                 }
             } else if item_type.contains("web_search") {
                 answer.web_searches += 1;
@@ -249,8 +246,7 @@ fn apply_cli_event(
                     }
                 }
                 if !chunk.is_empty() {
-                    answer.text.push_str(&chunk);
-                    on_content(&chunk);
+                    answer.text = chunk;
                 }
             }
         }
@@ -296,8 +292,9 @@ where
     }
 
     let mut answer = ChatResponse::default();
+    let mut commentary = None;
     lines::read_events(response, &cancel, |event| {
-        apply_event(event, &mut answer, &mut on_content)
+        apply_event(event, &mut answer, &mut commentary, &mut on_content)
     })
     .await?;
     if answer.text.trim().is_empty() {
@@ -308,17 +305,28 @@ where
     Ok(answer)
 }
 
+/// `commentary` is the id of a message that says what Codex is about to do. It is not part of
+/// the answer.
 fn apply_event(
     value: &Value,
     answer: &mut ChatResponse,
+    commentary: &mut Option<String>,
     on_content: &mut impl FnMut(&str),
 ) -> Result<(), String> {
     let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
 
     match kind {
+        "response.output_item.added" => {
+            let item = value.get("item").unwrap_or(&Value::Null);
+            if item.get("phase").and_then(Value::as_str) == Some("commentary") {
+                *commentary = item.get("id").and_then(Value::as_str).map(str::to_string);
+            }
+        }
         "response.output_text.delta" => {
+            let id = value.get("item_id").and_then(Value::as_str);
             if let Some(delta) = value.get("delta").and_then(Value::as_str)
                 && !delta.is_empty()
+                && (id.is_none() || id != commentary.as_deref())
             {
                 answer.text.push_str(delta);
                 on_content(delta);
@@ -513,7 +521,7 @@ mod tests {
             r#"{"type":"response.output_item.done","item":{"type":"message","content":[{"type":"output_text","text":"x","annotations":[{"type":"url_citation","start_index":0,"end_index":1,"url":"https://u.gg/b","title":"B"}]}]}}"#,
         ] {
             let event = serde_json::from_str(event).unwrap();
-            apply_event(&event, &mut answer, &mut |_| {}).unwrap();
+            apply_event(&event, &mut answer, &mut None, &mut |_| {}).unwrap();
         }
         let urls: Vec<_> = answer
             .sources
@@ -522,6 +530,40 @@ mod tests {
             .collect();
         assert_eq!(urls, ["https://u.gg/a", "https://u.gg/b"]);
         assert_eq!(answer.sources[1].title, "B");
+    }
+
+    #[test]
+    fn only_the_last_cli_message_is_the_answer() {
+        let mut answer = ChatResponse::default();
+        for event in [
+            json!({ "type": "item.completed", "item": { "type": "agent_message", "text": "I'll check." } }),
+            json!({ "type": "item.completed", "item": { "type": "web_search" } }),
+            json!({ "type": "item.completed", "item": { "type": "agent_message", "text": "Build: x" } }),
+        ] {
+            apply_cli_event(&event, &mut answer).unwrap();
+        }
+        assert_eq!(answer.text, "Build: x");
+        assert_eq!(answer.web_searches, 1);
+    }
+
+    #[test]
+    fn commentary_is_left_out_of_a_direct_answer() {
+        let mut answer = ChatResponse::default();
+        let mut commentary = None;
+        let mut shown = String::new();
+        for event in [
+            json!({ "type": "response.output_item.added", "item": { "type": "message", "id": "a", "phase": "commentary" } }),
+            json!({ "type": "response.output_text.delta", "item_id": "a", "delta": "I'll check." }),
+            json!({ "type": "response.output_item.added", "item": { "type": "message", "id": "b", "phase": "final_answer" } }),
+            json!({ "type": "response.output_text.delta", "item_id": "b", "delta": "Build: x" }),
+        ] {
+            apply_event(&event, &mut answer, &mut commentary, &mut |text| {
+                shown.push_str(text)
+            })
+            .unwrap();
+        }
+        assert_eq!(answer.text, "Build: x");
+        assert_eq!(shown, "Build: x");
     }
 
     #[test]
