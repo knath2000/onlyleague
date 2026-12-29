@@ -2,6 +2,7 @@
 //! Everything else calls `ask`, `follow_up`, `stop` or `reset`.
 
 use crate::ai::context::{self, Context};
+use crate::ai::prompt::SearchRule;
 use crate::ai::provider::Provider;
 use crate::ai::{
     AiSource, AiState, AiStatus, AiTurn, ChatMessage, ChatRequest, ChatResponse, prompt, research,
@@ -12,8 +13,8 @@ use crate::state::AppState;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::async_runtime::JoinHandle;
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -205,12 +206,14 @@ impl Question {
         &self,
         history: &AiState,
         history_limit: usize,
+        provider: Provider,
         context: &Context,
         research_block: &str,
     ) -> Vec<ChatMessage> {
         match self {
             Self::Build { style, note } => {
-                prompt::first_messages(context, style, note, research_block)
+                let rule = SearchRule::for_provider(provider, context);
+                prompt::first_messages(context, style, note, research_block, rule)
             }
             Self::FollowUp { question } => prompt::follow_up_messages(
                 history,
@@ -320,6 +323,7 @@ async fn answer(
         });
     }
 
+    let started = Instant::now();
     let settings = &job.settings;
     let research = research::gather(
         &settings.web_search,
@@ -333,6 +337,7 @@ async fn answer(
         messages: job.question.messages(
             &job.history,
             settings.history_limit,
+            settings.provider,
             &job.context,
             &research.block,
         ),
@@ -340,7 +345,16 @@ async fn answer(
         reasoning_effort: Some(REASONING_EFFORT.to_string()),
         web: research.native,
     };
-    let on_content = stream_to(app, cancel);
+    let sent = Instant::now();
+    let first_text = Arc::new(OnceLock::new());
+    let mut show = stream_to(app, cancel);
+    let on_content = {
+        let first_text = first_text.clone();
+        move |text: &str| {
+            first_text.get_or_init(|| sent.elapsed());
+            show(text);
+        }
+    };
     let mut answer = settings
         .provider
         .stream(settings, &request, cancel.clone(), on_content)
@@ -352,6 +366,16 @@ async fn answer(
         research::merge_sources(answer.sources, cited),
     );
     answer.web_searches += research.searches;
+    eprintln!(
+        "[onlyleague] AI answer: provider={} model={} research={:.1}s first_text={:.1}s \
+         total={:.1}s searches={}",
+        settings.provider.as_str(),
+        request.model,
+        (sent - started).as_secs_f64(),
+        (sent - started + first_text.get().copied().unwrap_or(Duration::ZERO)).as_secs_f64(),
+        started.elapsed().as_secs_f64(),
+        answer.web_searches
+    );
     if let Some(path) = &job.cache_path
         && !cancel.load(Ordering::SeqCst)
     {

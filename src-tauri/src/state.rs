@@ -74,6 +74,7 @@ pub fn set_baseline_loading(app: &AppHandle, key: String, context: String) {
         lcu.baseline_context = Some(context);
         lcu.baseline_status = BaselineStatus::Loading;
         lcu.baseline = None;
+        lcu.second_baseline = None;
         lcu.baseline_error = None;
     }
     emit(app);
@@ -97,10 +98,23 @@ pub fn set_baseline(app: &AppHandle, key: &str, baseline: MetaBaseline) {
             lcu.patch = Some(baseline.patch.clone());
         }
         lcu.baseline = Some(baseline);
+        lcu.second_baseline = None;
         lcu.baseline_status = BaselineStatus::Ready;
         lcu.baseline_error = None;
     }
     emit(app);
+}
+
+pub fn add_second_baseline(app: &AppHandle, key: &str, baseline: MetaBaseline) {
+    let added = app
+        .state::<AppState>()
+        .lcu
+        .lock()
+        .expect("lcu lock")
+        .add_second_baseline(key, baseline);
+    if added {
+        emit(app);
+    }
 }
 
 pub fn set_baseline_error(app: &AppHandle, key: &str, error: &str) {
@@ -113,6 +127,7 @@ pub fn set_baseline_error(app: &AppHandle, key: &str, error: &str) {
         lcu.baseline_status = BaselineStatus::Error;
         lcu.baseline_error = Some(error.to_string());
         lcu.baseline = None;
+        lcu.second_baseline = None;
     }
     emit(app);
 }

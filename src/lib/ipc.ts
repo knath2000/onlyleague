@@ -79,6 +79,8 @@ export type MetaBaseline = {
   gameMode: string;
   startingItems: string[];
   boots: string[];
+  /** Set when the boots come from a different site than the rest. */
+  bootsSource?: string;
   coreItems: string[];
   fourthItems: ItemPick[];
   fifthItems: ItemPick[];

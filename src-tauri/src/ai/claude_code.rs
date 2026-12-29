@@ -15,8 +15,9 @@ const CLI: Cli = Cli {
     home_folders: &[".local/bin", ".claude/local", ".npm-global/bin", ".bun/bin"],
     login_hint: "Run `claude` to log in first.",
 };
-const CLOSING: &str = "Answer the final USER message. Cite web sources as [domain](url). Do not \
-                       modify files or run shell commands.";
+const CLOSING: &str = "Answer the final USER message. Cite sources as [domain](url).";
+/// Claude Code's own default. Set here so that nothing else can change it.
+const EFFORT: &str = "medium";
 
 pub fn status() -> ProviderStatus {
     let Some(path) = CLI.detect() else {
@@ -67,36 +68,9 @@ where
     let path = CLI.detect().ok_or_else(|| {
         "Claude Code CLI is not installed. Install it and run `claude` to log in.".to_string()
     })?;
-    let system = request.system();
-
     let mut command = Command::new(path);
     command
-        .arg("-p")
-        .arg(prompt(&request.messages))
-        .arg("--output-format")
-        .arg("stream-json")
-        .arg("--verbose")
-        .arg("--include-partial-messages")
-        .arg("--permission-mode")
-        .arg("plan");
-    if !request.model.trim().is_empty() {
-        command.arg("--model").arg(&request.model);
-    }
-    if !system.trim().is_empty() {
-        command.arg("--append-system-prompt").arg(system);
-    }
-    if request.web {
-        command
-            .arg("--allowedTools")
-            .arg("WebSearch")
-            .arg("WebFetch");
-    } else {
-        command
-            .arg("--disallowedTools")
-            .arg("WebSearch")
-            .arg("WebFetch");
-    }
-    command
+        .args(arguments(request))
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("ANTHROPIC_AUTH_TOKEN");
 
@@ -194,6 +168,38 @@ where
     })
 }
 
+/// Start Claude Code with only the League instructions. The player's own plugins, MCP servers and
+/// `CLAUDE.md` belong to their other work and slow every answer down. Page fetching is left out
+/// because the build sites refuse it.
+fn arguments(request: &ChatRequest) -> Vec<String> {
+    let system = request.system();
+    let tools = if request.web { "WebSearch" } else { "" };
+    let prompt = prompt(&request.messages);
+    let mut arguments = vec![
+        "-p",
+        &prompt,
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--safe-mode",
+        "--effort",
+        EFFORT,
+        "--system-prompt",
+        &system,
+        "--tools",
+        tools,
+    ];
+    if request.web {
+        arguments.extend(["--allowedTools", tools]);
+    }
+    let model = request.model.trim();
+    if !model.is_empty() {
+        arguments.extend(["--model", model]);
+    }
+    arguments.into_iter().map(str::to_string).collect()
+}
+
 /// Note a web search by its tool-call id. The CLI reports each call twice: when it starts
 /// streaming and again in the complete message.
 fn record_search(block: &Value, searches: &mut HashSet<String>) {
@@ -240,6 +246,34 @@ mod tests {
             record_search(block, &mut searches);
         }
         assert_eq!(searches.len(), 2);
+    }
+
+    #[test]
+    fn claude_starts_clean_and_can_only_search() {
+        let mut request = ChatRequest {
+            model: String::new(),
+            messages: vec![ChatMessage::system("rules"), ChatMessage::user("question")],
+            max_tokens: 100,
+            reasoning_effort: Some("high".to_string()),
+            web: true,
+        };
+        let value = |arguments: &[String], flag: &str| {
+            let at = arguments.iter().position(|argument| argument == flag)?;
+            arguments.get(at + 1).cloned()
+        };
+        let online = arguments(&request);
+        assert!(online.iter().any(|argument| argument == "--safe-mode"));
+        assert_eq!(value(&online, "--system-prompt").as_deref(), Some("rules"));
+        assert_eq!(value(&online, "--tools").as_deref(), Some("WebSearch"));
+        assert_eq!(value(&online, "--effort").as_deref(), Some("medium"));
+        assert_eq!(value(&online, "--model"), None);
+
+        request.web = false;
+        request.model = "sonnet".to_string();
+        let offline = arguments(&request);
+        assert_eq!(value(&offline, "--tools").as_deref(), Some(""));
+        assert_eq!(value(&offline, "--allowedTools"), None);
+        assert_eq!(value(&offline, "--model").as_deref(), Some("sonnet"));
     }
 
     #[test]

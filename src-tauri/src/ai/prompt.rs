@@ -12,7 +12,62 @@ pub const DEFAULT_FOLLOW_UP: &str = "What should I buy next?";
 /// Prompt used when the player presses Ask without typing a question.
 const DEFAULT_ASK_PROMPT: &str = "Analyze both team comps and user selected/champ and role to give the best item build path for this game";
 
-fn initial_system(patch: &str) -> String {
+/// When the AI should search the web before its first answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchRule {
+    Verify,
+    VerifyBriefly,
+    OnlyIfNeeded,
+}
+
+impl SearchRule {
+    /// Claude Code searches slowly and gets little more than links, so it only searches for what
+    /// the app could not supply.
+    pub fn for_provider(provider: Provider, context: &Context) -> Self {
+        match provider {
+            Provider::ClaudeCode if context.has_two_sources => Self::OnlyIfNeeded,
+            Provider::ClaudeCode => Self::VerifyBriefly,
+            Provider::OpenRouter | Provider::Codex => Self::Verify,
+        }
+    }
+
+    fn text(self) -> &'static str {
+        match self {
+            Self::Verify => {
+                "Use the web search tool to verify the current patch's item and rune data before \
+                 answering; search again if the first results are thin."
+            }
+            Self::VerifyBriefly => {
+                "Use the web search tool to verify the current patch's item and rune data before \
+                 answering, with at most two searches in total."
+            }
+            Self::OnlyIfNeeded => {
+                "`baseline` and `secondBaseline` were fetched from two sites for this patch just \
+                 now, so treat them as verified and cite their `sourceUrl`. Compare them, and \
+                 weigh their sample sizes where they disagree. Do not search the web to confirm \
+                 them; search at most once, and only if the player's question needs something \
+                 they do not contain."
+            }
+        }
+    }
+}
+
+/// Sites use the year for the patch: the client's 16.24 is 26.24 there.
+fn patch_names(patch: &str) -> String {
+    let mut parts = patch.split('.');
+    match (
+        parts.next().and_then(|major| major.parse::<u32>().ok()),
+        parts.next(),
+    ) {
+        (Some(major), Some(minor)) if major >= 15 => format!(
+            "The game is on patch {patch}, which many sites call {}.{minor}.",
+            major + 10
+        ),
+        _ => format!("The game is on patch {patch}."),
+    }
+}
+
+fn initial_system(patch: &str, rule: SearchRule) -> String {
     if patch == "unknown" {
         "You are OnlyLeague, a concise League of Legends build coach. \
          Analyze both team compositions, the player's champion, and their assigned role. \
@@ -29,10 +84,12 @@ fn initial_system(patch: &str) -> String {
          give the build plan."
             .to_string()
     } else {
+        let names = patch_names(patch);
+        let search = rule.text();
         format!(
             "You are OnlyLeague, a concise League of Legends build coach. \
              Analyze both team compositions, the player's champion, and their assigned role. \
-             The game is on patch {patch}. Every recommendation must be valid on this patch; \
+             {names} Every recommendation must be valid on this patch; \
              treat builds, items, and runes from older patches as outdated. If a web source \
              references a different patch, do not copy it; verify against this patch. Include \
              the patch number in web-search queries. Use the provided meta baseline (its \
@@ -40,9 +97,7 @@ fn initial_system(patch: &str) -> String {
              real item names; adjust only when the requested \
              style, enemy threats, or live game state justify it. For web verification, prefer \
              u.gg and mobalytics.gg and include both in your search query; use OP.GG, \
-             LoLalytics, MetaSRC, and Riot/wiki pages only as fallback. Use the web search tool \
-             to verify the current patch's item and rune data before answering; search again if \
-             the first results are thin. Cite the sources you rely on as [domain](url). Reply \
+             LoLalytics, MetaSRC, and Riot/wiki pages only as fallback. {search} Cite the sources you rely on as [domain](url). Reply \
              in plain text (no JSON, no code fences) and keep it under 220 words. Structure \
              the answer as: Build, Why, Skills/Runes, Pivots. Do not mention that you are an \
              AI; just give the build plan."
@@ -62,9 +117,10 @@ fn follow_up_system(patch: &str) -> String {
          in plain text (no JSON, no code fences)."
             .to_string()
     } else {
+        let names = patch_names(patch);
         format!(
             "You are OnlyLeague, a concise League of Legends build coach continuing a build \
-             consultation on patch {patch}. The final user message contains the current game \
+             consultation. {names} The final user message contains the current game \
              state and a follow-up question; always base your answer on that live state and \
              treat earlier answers as potentially stale. Answer the follow-up directly in under \
              160 words; do not repeat the whole build unless asked. Search the web only when \
@@ -81,6 +137,7 @@ pub fn first_messages(
     style: &str,
     note: &str,
     research_block: &str,
+    rule: SearchRule,
 ) -> Vec<ChatMessage> {
     let state = with_request(&context.state, style, note);
     let mut user = compose_user_prompt(&state, &context.patch_line, style, note);
@@ -89,7 +146,7 @@ pub fn first_messages(
         user.push_str(research_block);
     }
     vec![
-        ChatMessage::system(initial_system(&context.patch)),
+        ChatMessage::system(initial_system(&context.patch, rule)),
         ChatMessage::user(user),
     ]
 }
@@ -227,6 +284,7 @@ mod tests {
             game_mode: "ranked".to_string(),
             phase: "ChampSelect".to_string(),
             enemies: vec!["Zed".to_string()],
+            has_two_sources: false,
             state: json!({ "champion": "Ahri", "gameTime": 842, "gold": 1450 }),
         }
     }
@@ -309,10 +367,38 @@ mod tests {
     #[test]
     fn prompt_does_not_name_the_wrong_baseline_source() {
         for patch in ["unknown", "16.23.1"] {
-            let prompt = initial_system(patch);
+            let prompt = initial_system(patch, SearchRule::Verify);
             assert!(!prompt.contains("OP.GG meta baseline"));
             assert!(prompt.contains("`source` field"));
         }
+    }
+
+    #[test]
+    fn only_claude_skips_the_search_when_two_sources_agree() {
+        let mut context = context();
+        let rule = |provider, context: &Context| SearchRule::for_provider(provider, context);
+        assert_eq!(
+            rule(Provider::ClaudeCode, &context),
+            SearchRule::VerifyBriefly
+        );
+        context.has_two_sources = true;
+        assert_eq!(
+            rule(Provider::ClaudeCode, &context),
+            SearchRule::OnlyIfNeeded
+        );
+        for provider in [Provider::Codex, Provider::OpenRouter] {
+            assert_eq!(rule(provider, &context), SearchRule::Verify);
+        }
+        let system = initial_system("16.24.1", SearchRule::OnlyIfNeeded);
+        assert!(system.contains("Do not search the web to confirm"));
+        assert!(!system.contains("Use the web search tool"));
+    }
+
+    #[test]
+    fn the_patch_is_given_in_both_styles() {
+        assert!(patch_names("16.24.1").contains("many sites call 26.24."));
+        assert_eq!(patch_names("mock"), "The game is on patch mock.");
+        assert_eq!(patch_names("14.3.1"), "The game is on patch 14.3.1.");
     }
 
     #[test]
@@ -342,7 +428,13 @@ mod tests {
             with_request(&state, "Tank", "why?"),
             json!({ "role": "MID", "style": "Tank", "note": "why?", "allies": ["Vi"], "enemies": ["Zed"] })
         );
-        let messages = first_messages(&context(), "Tank", "why?", "Web research: x");
+        let messages = first_messages(
+            &context(),
+            "Tank",
+            "why?",
+            "Web research: x",
+            SearchRule::Verify,
+        );
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].role, "system");
         assert!(

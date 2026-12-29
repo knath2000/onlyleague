@@ -54,7 +54,10 @@ export default function BuildCard({ baseline }: { baseline: MetaBaseline }) {
       </div>
 
       <BuildRow label="Start" items={baseline.startingItems} />
-      <BuildRow label="Boots" items={baseline.boots} />
+      <BuildRow
+        label={baseline.bootsSource ? `Boots · ${baseline.bootsSource}` : "Boots"}
+        items={baseline.boots}
+      />
       <BuildRow label="Core" items={baseline.coreItems} core />
       <BuildRow
         label="4th"

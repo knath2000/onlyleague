@@ -210,7 +210,11 @@ async fn run_fetch(app: AppHandle, request: BaselineRequest) {
                 request.game_mode.as_str(),
                 baseline.source
             );
+            let patch = (baseline.source == "u.gg").then(|| baseline.patch.clone());
             state::set_baseline(&app, &request.key, baseline);
+            if let Some(patch) = patch {
+                add_second_baseline(&app, &request, &patch).await;
+            }
         }
         Err(error) => {
             eprintln!(
@@ -219,6 +223,18 @@ async fn run_fetch(app: AppHandle, request: BaselineRequest) {
             );
             state::set_baseline_error(&app, &request.key, &error);
         }
+    }
+}
+
+/// Get OP.GG's view of the same pick, so the AI can compare two sources without searching the
+/// web. The panel already shows the baseline, so a failure changes nothing.
+async fn add_second_baseline(app: &AppHandle, request: &BaselineRequest, patch: &str) {
+    match fetch_opgg(app, request, patch).await {
+        Ok(second) => state::add_second_baseline(app, &request.key, second),
+        Err(error) => eprintln!(
+            "[onlyleague] no OP.GG comparison ({}): {error}",
+            request.key
+        ),
     }
 }
 
@@ -259,18 +275,26 @@ async fn fetch(app: &AppHandle, request: &BaselineRequest) -> Result<MetaBaselin
     }
 
     // 4. OP.GG fallback.
-    let opgg_path = cache_path_opgg(app, &patch, request)?;
-    if let Some(cached) = request.cached(&opgg_path, "OP.GG", false) {
+    fetch_opgg(app, request, &patch)
+        .await
+        .map_err(|error| format!("u.gg failed: {ugg_error}; OP.GG failed: {error}"))
+}
+
+async fn fetch_opgg(
+    app: &AppHandle,
+    request: &BaselineRequest,
+    patch: &str,
+) -> Result<MetaBaseline, String> {
+    let path = cache_path_opgg(app, patch, request)?;
+    if let Some(cached) = request.cached(&path, "OP.GG", false) {
         return Ok(cached);
     }
     let result = OpggClient::new()?
-        .champion_analysis(&request.champion, request.role, request.game_mode, &patch)
+        .champion_analysis(&request.champion, request.role, request.game_mode, patch)
         .await;
     match result {
-        Ok(baseline) => Ok(request.store(&opgg_path, baseline)),
-        Err(error) => request
-            .cached(&opgg_path, "OP.GG", true)
-            .ok_or_else(|| format!("u.gg failed: {ugg_error}; OP.GG failed: {error}")),
+        Ok(baseline) => Ok(request.store(&path, baseline)),
+        Err(error) => request.cached(&path, "OP.GG", true).ok_or(error),
     }
 }
 

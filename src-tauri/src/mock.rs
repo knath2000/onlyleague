@@ -208,6 +208,7 @@ pub fn baseline_fixture() -> MetaBaseline {
             "Health Potion".to_string(),
         ],
         boots: vec!["Sorcerer's Shoes".to_string()],
+        boots_source: None,
         core_items: vec![
             "Malignance".to_string(),
             "Shadowflame".to_string(),

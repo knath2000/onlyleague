@@ -289,6 +289,7 @@ fn build_baseline(
         game_mode,
         starting_items: names(&data["starter_items"]),
         boots: names(&data["boots"]),
+        boots_source: None,
         core_items: names(&data["core_items"]),
         fourth_items: picks(&data["fourth_items"]),
         fifth_items: picks(&data["fifth_items"]),

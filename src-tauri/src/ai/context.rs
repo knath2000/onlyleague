@@ -3,6 +3,9 @@ use crate::lcu::game::LcuState;
 use crate::liveclient::{InGameState, LivePlayer};
 use serde_json::{Value, json};
 
+/// Fewer games than this say little about a build.
+const MIN_GAMES: i64 = 1000;
+
 /// The game as the AI sees it when a question is asked.
 pub struct Context {
     pub patch: String,
@@ -13,6 +16,8 @@ pub struct Context {
     pub game_mode: String,
     pub phase: String,
     pub enemies: Vec<String>,
+    /// Two sites' builds for this patch are part of `state`, so the web has little to add.
+    pub has_two_sources: bool,
     /// Everything known about the game, sent as JSON.
     pub state: Value,
 }
@@ -95,6 +100,7 @@ pub fn gather(lcu: &LcuState) -> Result<Context, String> {
         Some(label) => format!("Current patch: {patch} (baseline label: {label})"),
         None => format!("Current patch: {patch}"),
     };
+    let has_two_sources = has_two_sources(lcu, &patch);
     let phase = lcu.phase.clone();
 
     let in_game_context = in_game.as_ref().map(game_context);
@@ -107,6 +113,7 @@ pub fn gather(lcu: &LcuState) -> Result<Context, String> {
         "allies": allies,
         "enemies": enemies.clone(),
         "baseline": baseline,
+        "secondBaseline": lcu.second_baseline,
         "inGame": in_game_context,
     });
 
@@ -118,8 +125,20 @@ pub fn gather(lcu: &LcuState) -> Result<Context, String> {
         game_mode,
         phase,
         enemies,
+        has_two_sources,
         state,
     })
+}
+
+/// Whether both sites' builds are there for `patch`, and u.gg's is not just the first few games
+/// after a patch.
+fn has_two_sources(lcu: &LcuState, patch: &str) -> bool {
+    match (&lcu.baseline, &lcu.second_baseline) {
+        (Some(first), Some(second)) => {
+            first.patch == patch && second.patch == patch && first.stats.play >= MIN_GAMES
+        }
+        _ => false,
+    }
 }
 
 fn game_context(game: &InGameState) -> Value {
@@ -213,6 +232,29 @@ mod tests {
         let live = gather(&lcu).unwrap();
         assert_eq!(live.enemies.len(), 5);
         assert!(live.state["inGame"]["gold"].is_number());
+    }
+
+    #[test]
+    fn two_sources_need_the_same_patch_and_enough_games() {
+        let baseline = |patch: &str, play: i64| {
+            let mut baseline = crate::mock::baseline_fixture();
+            baseline.patch = patch.to_string();
+            baseline.stats.play = play;
+            baseline
+        };
+        let check = |first, second| {
+            let lcu = LcuState {
+                baseline: Some(first),
+                second_baseline: second,
+                ..LcuState::default()
+            };
+            has_two_sources(&lcu, "16.24.1")
+        };
+        let good = baseline("16.24.1", 5000);
+        assert!(check(good.clone(), Some(good.clone())));
+        assert!(!check(good.clone(), None));
+        assert!(!check(good.clone(), Some(baseline("16.23.1", 5000))));
+        assert!(!check(baseline("16.24.1", 40), Some(good)));
     }
 
     #[test]

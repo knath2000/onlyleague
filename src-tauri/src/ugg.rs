@@ -195,6 +195,7 @@ impl UggClient {
             game_mode,
             starting_items: item_names(&starting_ids, data),
             boots: boots.map(|(_, name)| vec![name]).unwrap_or_default(),
+            boots_source: None,
             core_items: item_names(&core_ids, data),
             fourth_items: late_picks(late.first(), total_matches, data),
             fifth_items: late_picks(late.get(1), total_matches, data),

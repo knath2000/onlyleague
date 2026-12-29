@@ -42,6 +42,9 @@ pub struct MetaBaseline {
     pub game_mode: GameMode,
     pub starting_items: Vec<String>,
     pub boots: Vec<String>,
+    /// Set when the boots come from a different site than the rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boots_source: Option<String>,
     pub core_items: Vec<String>,
     pub fourth_items: Vec<ItemPick>,
     pub fifth_items: Vec<ItemPick>,

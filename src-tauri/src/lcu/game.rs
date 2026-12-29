@@ -31,6 +31,8 @@ pub struct LcuState {
     pub patch: Option<String>,
     pub queue_id: Option<i64>,
     pub baseline: Option<MetaBaseline>,
+    /// The same pick according to OP.GG, when `baseline` is from u.gg.
+    pub second_baseline: Option<MetaBaseline>,
     pub baseline_status: BaselineStatus,
     pub baseline_error: Option<String>,
     pub baseline_key: Option<String>,
@@ -158,12 +160,30 @@ impl LcuState {
         let had_baseline = self.baseline.take().is_some()
             || self.baseline_status != BaselineStatus::Idle
             || self.baseline_key.is_some();
+        self.second_baseline = None;
         self.baseline_status = BaselineStatus::Idle;
         self.baseline_error = None;
         self.baseline_key = None;
         self.baseline_context = None;
         self.in_game = None;
         had_draft || had_baseline
+    }
+
+    /// Add OP.GG's view of the pick `key`, and its boots if u.gg lists none. Returns whether the
+    /// pick is still the current one.
+    pub fn add_second_baseline(&mut self, key: &str, second: MetaBaseline) -> bool {
+        if self.baseline_key.as_deref() != Some(key) {
+            return false;
+        }
+        let Some(baseline) = self.baseline.as_mut() else {
+            return false;
+        };
+        if baseline.boots.is_empty() && !second.boots.is_empty() {
+            baseline.boots = second.boots.clone();
+            baseline.boots_source = Some(second.source.clone());
+        }
+        self.second_baseline = Some(second);
+        true
     }
 
     fn name_champions(&mut self, summary: &[Value]) {
@@ -301,6 +321,33 @@ mod tests {
         lcu.apply(GameEvent::Patch("mock"));
         assert!(lcu.apply(GameEvent::MockEnded).reset_ai);
         assert!(lcu.patch.is_none() && lcu.champ_select.is_none() && lcu.phase.is_empty());
+    }
+
+    #[test]
+    fn a_second_baseline_only_fills_missing_boots_of_the_current_pick() {
+        let boots = |names: &[&str]| MetaBaseline {
+            boots: names.iter().map(|name| name.to_string()).collect(),
+            ..crate::mock::baseline_fixture()
+        };
+        let mut lcu = drafted();
+        lcu.baseline = Some(boots(&[]));
+        assert!(!lcu.add_second_baseline("Zed:MID:ranked", boots(&["Swiftness"])));
+        assert!(lcu.second_baseline.is_none());
+
+        assert!(lcu.add_second_baseline("Ahri:MID:ranked", boots(&["Swiftness"])));
+        let baseline = lcu.baseline.as_ref().unwrap();
+        assert_eq!(baseline.boots, ["Swiftness"]);
+        assert_eq!(baseline.boots_source.as_deref(), Some("OP.GG"));
+
+        lcu.baseline = Some(boots(&["Sorcerer's Shoes"]));
+        lcu.add_second_baseline("Ahri:MID:ranked", boots(&["Swiftness"]));
+        let baseline = lcu.baseline.as_ref().unwrap();
+        assert_eq!(baseline.boots, ["Sorcerer's Shoes"]);
+        assert!(baseline.boots_source.is_none());
+
+        lcu.apply(GameEvent::Phase("Lobby"));
+        lcu.apply(GameEvent::SessionEnded);
+        assert!(lcu.second_baseline.is_none());
     }
 
     #[test]
