@@ -116,12 +116,12 @@ pub fn codex_status(
             .codex_transport
             .clone()
     });
-    crate::ai::orchestrate::codex_status(&transport)
+    crate::ai::codex::status(&transport)
 }
 
 #[tauri::command(async)]
 pub fn claude_status() -> crate::ai::ProviderStatus {
-    crate::ai::orchestrate::claude_status()
+    crate::ai::claude_code::status()
 }
 
 #[tauri::command(async)]

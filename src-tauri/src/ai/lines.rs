@@ -1,3 +1,34 @@
+use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Read a server-sent event stream and pass each JSON event to `on_event`.
+pub async fn read_events(
+    mut response: reqwest::Response,
+    cancel: &AtomicBool,
+    mut on_event: impl FnMut(&Value) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut buffer = LineBuffer::default();
+    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Stopped.".to_string());
+        }
+        for line in buffer.push(&chunk) {
+            if let Some(event) = parse_event(&line) {
+                on_event(&event)?;
+            }
+        }
+    }
+    match buffer.finish().as_deref().and_then(parse_event) {
+        Some(event) => on_event(&event),
+        None => Ok(()),
+    }
+}
+
+/// The JSON in a `data:` line. Comments, `[DONE]` and anything unreadable are skipped.
+fn parse_event(line: &str) -> Option<Value> {
+    serde_json::from_str(line.trim().strip_prefix("data:")?.trim()).ok()
+}
+
 /// Splits a byte stream into text lines. Bytes are decoded only once a line is complete, so a
 /// character that is split across two network chunks is not turned into `�`.
 #[derive(Default)]
@@ -30,6 +61,23 @@ impl LineBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_json_data_lines_are_events() {
+        assert_eq!(
+            parse_event("data: {\"type\":\"error\"}").unwrap()["type"],
+            "error"
+        );
+        for line in [
+            "",
+            ": keep-alive",
+            "event: message",
+            "data: [DONE]",
+            "data: {\"cut",
+        ] {
+            assert!(parse_event(line).is_none(), "{line}");
+        }
+    }
 
     #[test]
     fn characters_split_across_chunks_survive() {

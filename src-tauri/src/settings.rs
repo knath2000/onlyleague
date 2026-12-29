@@ -1,10 +1,10 @@
+use crate::ai::provider::Provider;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager};
 
 pub const DEFAULT_MODEL: &str = "deepseek/deepseek-v4.1-flash-1017";
 pub const DEFAULT_CODEX_MODEL: &str = "gpt-6-luna";
-pub const DEFAULT_PROVIDER: &str = "openrouter";
 pub const DEFAULT_WEB_SEARCH: &str = "auto";
 pub const DEFAULT_CODEX_TRANSPORT: &str = "auto";
 pub const DEFAULT_HISTORY_LIMIT: usize = 12;
@@ -14,8 +14,7 @@ pub const DEFAULT_HISTORY_LIMIT: usize = 12;
 pub struct Settings {
     pub mock_mode: bool,
     pub mock_scenario: String,
-    /// Active AI provider: `openrouter`, `codex`, or `claude-code`.
-    pub provider: String,
+    pub provider: Provider,
     /// OpenRouter model slug (kept as `model` for backwards compatibility).
     pub model: String,
     /// Codex model slug. Empty means the built-in default.
@@ -37,7 +36,7 @@ impl Default for Settings {
         Self {
             mock_mode: false,
             mock_scenario: "draft".to_string(),
-            provider: DEFAULT_PROVIDER.to_string(),
+            provider: Provider::default(),
             model: DEFAULT_MODEL.to_string(),
             model_codex: String::new(),
             model_claude: String::new(),
@@ -70,4 +69,32 @@ pub fn save(app: &AppHandle, settings: &Settings) -> Result<(), String> {
     }
     let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
     std::fs::write(path, json).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAVED: &str = r#"{
+        "mockMode": true, "mockScenario": "inGame", "provider": "codex", "model": "a/b",
+        "modelCodex": "c", "modelClaude": "", "codexTransport": "direct", "webSearch": "exa",
+        "historyLimit": 5, "region": "euw", "hotkey": "⌘⇧L"
+    }"#;
+
+    #[test]
+    fn a_saved_file_loads_and_saves_unchanged() {
+        let settings: Settings = serde_json::from_str(SAVED).unwrap();
+        assert_eq!(settings.provider, Provider::Codex);
+        let saved: serde_json::Value = serde_json::from_str(SAVED).unwrap();
+        assert_eq!(serde_json::to_value(&settings).unwrap(), saved);
+    }
+
+    #[test]
+    fn an_unknown_provider_keeps_the_other_settings() {
+        let settings: Settings =
+            serde_json::from_str(&SAVED.replace("codex\"", "gemini\"")).unwrap();
+        assert_eq!(settings.provider, Provider::OpenRouter);
+        assert_eq!(settings.model, "a/b");
+        assert_eq!(settings.history_limit, 5);
+    }
 }

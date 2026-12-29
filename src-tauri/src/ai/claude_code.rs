@@ -1,17 +1,25 @@
 use crate::ai::research;
-use crate::ai::subprocess::CliProcess;
-use crate::ai::{ChatMessage, ChatRequest, ChatResponse, ProviderStatus};
+use crate::ai::subprocess::Cli;
+use crate::ai::{ChatMessage, ChatRequest, ChatResponse, ProviderStatus, transcript};
 use serde_json::Value;
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Read};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::PathBuf;
+use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::AtomicBool;
+
+const CLI: Cli = Cli {
+    name: "Claude Code",
+    binary: "claude",
+    override_env: "CLAUDE_BIN",
+    home_folders: &[".local/bin", ".claude/local", ".npm-global/bin", ".bun/bin"],
+    login_hint: "Run `claude` to log in first.",
+};
+const CLOSING: &str = "Answer the final USER message. Cite web sources as [domain](url). Do not \
+                       modify files or run shell commands.";
 
 pub fn status() -> ProviderStatus {
-    let Some(path) = detect_cli() else {
+    let Some(path) = CLI.detect() else {
         return ProviderStatus {
             available: false,
             logged_in: false,
@@ -56,22 +64,15 @@ fn stream_blocking<F>(
 where
     F: FnMut(&str),
 {
-    let path = detect_cli().ok_or_else(|| {
+    let path = CLI.detect().ok_or_else(|| {
         "Claude Code CLI is not installed. Install it and run `claude` to log in.".to_string()
     })?;
-    let prompt = transcript(&request.messages);
-    let system = request
-        .messages
-        .iter()
-        .filter(|message| message.role == "system")
-        .map(|message| message.content.as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    let system = request.system();
 
     let mut command = Command::new(path);
     command
         .arg("-p")
-        .arg(prompt)
+        .arg(prompt(&request.messages))
         .arg("--output-format")
         .arg("stream-json")
         .arg("--verbose")
@@ -97,27 +98,7 @@ where
     }
     command
         .env_remove("ANTHROPIC_API_KEY")
-        .env_remove("ANTHROPIC_AUTH_TOKEN")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut process = CliProcess::spawn(&mut command, cancel.clone(), Duration::from_secs(180))
-        .map_err(|error| {
-            format!("Could not start Claude Code: {error}. Run `claude` to log in first.")
-        })?;
-    let stdout = process
-        .child
-        .stdout
-        .take()
-        .ok_or_else(|| "Claude Code produced no output.".to_string())?;
-    let stderr = process.child.stderr.take().map(|stderr| {
-        std::thread::spawn(move || {
-            let mut buffer = String::new();
-            let _ = BufReader::new(stderr).read_to_string(&mut buffer);
-            buffer
-        })
-    });
+        .env_remove("ANTHROPIC_AUTH_TOKEN");
 
     let mut partial = String::new();
     let mut assistant_text = String::new();
@@ -125,18 +106,7 @@ where
     let mut result_error: Option<String> = None;
     let mut searches = HashSet::new();
 
-    for line in BufReader::new(stdout).lines() {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("Stopped.".to_string());
-        }
-        let Ok(line) = line else { continue };
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
+    let exit = CLI.run(&mut command, cancel, |value| {
         match value.get("type").and_then(Value::as_str).unwrap_or("") {
             "stream_event" => {
                 let event = value.get("event").unwrap_or(&Value::Null);
@@ -192,22 +162,15 @@ where
             }
             _ => {}
         }
-    }
-
-    let status = process.wait().map_err(|error| error.to_string())?;
-    if cancel.load(Ordering::Relaxed) {
-        return Err("Stopped.".to_string());
-    }
-    let stderr = stderr
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default();
+        Ok(())
+    })?;
     if let Some(error) = result_error {
         return Err(error);
     }
-    if !status.success() && partial.is_empty() && final_result.is_none() {
+    if !exit.status.success() && partial.is_empty() && final_result.is_none() {
         return Err(format!(
-            "Claude Code exited with {status}: {}",
-            stderr.trim()
+            "Claude Code exited with {}: {}",
+            exit.status, exit.stderr
         ));
     }
 
@@ -220,7 +183,7 @@ where
         on_content(&assistant_text);
         assistant_text
     } else {
-        return Err(format!("Claude Code returned no answer. {}", stderr.trim()));
+        return Err(format!("Claude Code returned no answer. {}", exit.stderr));
     };
 
     let sources = research::extract_sources(&text);
@@ -242,54 +205,12 @@ fn record_search(block: &Value, searches: &mut HashSet<String>) {
     }
 }
 
-fn transcript(messages: &[ChatMessage]) -> String {
-    let mut out = String::new();
-    for message in messages {
-        if message.role == "system" {
-            continue;
-        }
-        let label = if message.role == "assistant" {
-            "ASSISTANT"
-        } else {
-            "USER"
-        };
-        out.push_str(label);
-        out.push_str(":\n");
-        out.push_str(&message.content);
-        out.push_str("\n\n");
-    }
-    out.push_str(
-        "Answer the final USER message. Cite web sources as [domain](url). Do not modify files \
-         or run shell commands.",
-    );
-    out
-}
-
-fn detect_cli() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(path) = std::env::var_os("CLAUDE_BIN") {
-        candidates.push(PathBuf::from(path));
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = PathBuf::from(home);
-        candidates.push(home.join(".local/bin/claude"));
-        candidates.push(home.join(".claude/local/claude"));
-        candidates.push(home.join(".npm-global/bin/claude"));
-        candidates.push(home.join(".bun/bin/claude"));
-    }
-    candidates.push(PathBuf::from("/opt/homebrew/bin/claude"));
-    candidates.push(PathBuf::from("/usr/local/bin/claude"));
-    candidates.push(PathBuf::from("claude"));
-    candidates.into_iter().find(|path| is_executable(path))
-}
-
-fn is_executable(path: &Path) -> bool {
-    if path.is_absolute() {
-        return path.is_file();
-    }
-    std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(path).is_file()))
-        .unwrap_or(false)
+/// The system messages go to the CLI separately.
+fn prompt(messages: &[ChatMessage]) -> String {
+    transcript(
+        messages.iter().filter(|message| message.role != "system"),
+        CLOSING,
+    )
 }
 
 fn logged_in() -> bool {
@@ -328,7 +249,7 @@ mod tests {
             ChatMessage::user("question"),
             ChatMessage::assistant("answer"),
         ];
-        let text = transcript(&messages);
+        let text = prompt(&messages);
         assert!(!text.contains("rules"));
         assert!(text.contains("USER:\nquestion"));
         assert!(text.contains("ASSISTANT:\nanswer"));

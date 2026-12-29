@@ -1,20 +1,26 @@
-use crate::ai::lines::LineBuffer;
+use crate::ai::codex_auth::{
+    self, ensure_fresh_access, read_auth, refresh_access, resolve_account_id,
+};
+use crate::ai::lines;
 use crate::ai::research;
-use crate::ai::subprocess::CliProcess;
-use crate::ai::{AiSource, ChatMessage, ChatRequest, ChatResponse, ProviderStatus};
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use crate::ai::subprocess::Cli;
+use crate::ai::{AiSource, ChatRequest, ChatResponse, ProviderStatus, transcript};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
-const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
-const TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
+const CLI: Cli = Cli {
+    name: "the Codex CLI",
+    binary: "codex",
+    override_env: "CODEX_BIN",
+    home_folders: &[".codex/bin", ".local/bin", ".npm-global/bin"],
+    login_hint: "Run `codex login` first.",
+};
+const CLOSING: &str = "Answer the final USER message using the conversation above. Cite web \
+                       sources as [domain](url).";
 const RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 const CLIENT_VERSION: &str = "1.0.0";
 const CLI_MISSING: &str = "Codex CLI is not installed. Install it and run `codex login`, or \
@@ -25,10 +31,9 @@ pub fn default_model() -> &'static str {
 }
 
 pub fn status(transport: &str) -> ProviderStatus {
-    let cli = detect_cli();
-    let auth = auth_path().filter(|path| path.exists());
+    let cli = CLI.detect();
     let cli_ready = cli.as_ref().is_some_and(|path| cli_logged_in(path));
-    status_for(transport, cli.as_deref(), cli_ready, auth.is_some())
+    status_for(transport, cli.as_deref(), cli_ready, codex_auth::exists())
 }
 
 fn status_for(
@@ -118,26 +123,27 @@ fn resolve_transport(transport: &str) -> Result<String, String> {
     let transport = transport.trim().to_ascii_lowercase();
     match transport.as_str() {
         "cli" => {
-            if detect_cli().is_none() {
+            if CLI.detect().is_none() {
                 return Err(CLI_MISSING.to_string());
             }
             Ok("cli".to_string())
         }
         "direct" => {
-            if auth_path().filter(|path| path.exists()).is_none() {
+            if !codex_auth::exists() {
                 return Err("No ~/.codex/auth.json found. Run `codex login` first.".to_string());
             }
             Ok("direct".to_string())
         }
         _ => {
-            if detect_cli()
+            if CLI
+                .detect()
                 .as_ref()
                 .is_some_and(|path| cli_logged_in(path))
             {
                 Ok("cli".to_string())
-            } else if auth_path().filter(|path| path.exists()).is_some() {
+            } else if codex_auth::exists() {
                 Ok("direct".to_string())
-            } else if detect_cli().is_some() {
+            } else if CLI.detect().is_some() {
                 Ok("cli".to_string())
             } else {
                 Err(
@@ -147,37 +153,6 @@ fn resolve_transport(transport: &str) -> Result<String, String> {
             }
         }
     }
-}
-
-fn detect_cli() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(path) = std::env::var_os("CODEX_BIN") {
-        candidates.push(PathBuf::from(path));
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = PathBuf::from(home);
-        candidates.push(home.join(".codex/bin/codex"));
-        candidates.push(home.join(".local/bin/codex"));
-        candidates.push(home.join(".npm-global/bin/codex"));
-    }
-    candidates.push(PathBuf::from("/opt/homebrew/bin/codex"));
-    candidates.push(PathBuf::from("/usr/local/bin/codex"));
-    candidates.push(PathBuf::from("codex"));
-    candidates.into_iter().find(|path| is_executable(path))
-}
-
-fn is_executable(path: &Path) -> bool {
-    if path.is_absolute() {
-        return path.is_file();
-    }
-    std::env::var_os("PATH")
-        .map(|paths| {
-            std::env::split_paths(&paths).any(|dir| {
-                let candidate = dir.join(path);
-                candidate.is_file()
-            })
-        })
-        .unwrap_or(false)
 }
 
 fn cli_logged_in(path: &Path) -> bool {
@@ -190,10 +165,6 @@ fn cli_logged_in(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn auth_path() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex/auth.json"))
-}
-
 fn stream_cli<F>(
     request: &ChatRequest,
     cancel: Arc<AtomicBool>,
@@ -202,14 +173,14 @@ fn stream_cli<F>(
 where
     F: FnMut(&str),
 {
-    let path = detect_cli().ok_or_else(|| "Codex CLI is not installed.".to_string())?;
+    let path = CLI
+        .detect()
+        .ok_or_else(|| "Codex CLI is not installed.".to_string())?;
     let model = if request.model.trim().is_empty() {
         default_model().to_string()
     } else {
         request.model.clone()
     };
-    let prompt = transcript(&request.messages);
-
     let mut command = Command::new(path);
     command
         .arg("exec")
@@ -225,127 +196,74 @@ where
         } else {
             "web_search=\"disabled\""
         })
-        .arg(prompt)
+        .arg(transcript(&request.messages, CLOSING))
         .env_remove("OPENAI_API_KEY")
-        .env_remove("CODEX_API_KEY")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .env_remove("CODEX_API_KEY");
 
-    let mut process = CliProcess::spawn(&mut command, cancel.clone(), Duration::from_secs(180))
-        .map_err(|error| {
-            format!("Could not start the Codex CLI: {error}. Run `codex login` first.")
-        })?;
-    let stdout = process
-        .child
-        .stdout
-        .take()
-        .ok_or_else(|| "Codex CLI produced no output.".to_string())?;
-    let stderr = process.child.stderr.take().map(|stderr| {
-        std::thread::spawn(move || {
-            let mut buffer = String::new();
-            let _ = BufReader::new(stderr).read_to_string(&mut buffer);
-            buffer
-        })
-    });
-
-    let mut text = String::new();
-    let mut web_searches = 0u32;
-    for line in BufReader::new(stdout).lines() {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("Stopped.".to_string());
-        }
-        let Ok(line) = line else { continue };
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
-        match kind {
-            "item.completed" => {
-                let item = value.get("item").unwrap_or(&Value::Null);
-                let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-                if item_type == "agent_message" {
-                    if let Some(message) = item.get("text").and_then(Value::as_str)
-                        && !message.is_empty()
-                    {
-                        text.push_str(message);
-                        on_content(message);
-                    }
-                } else if item_type.contains("web_search") {
-                    web_searches += 1;
-                }
-            }
-            "message" => {
-                if value.get("role").and_then(Value::as_str) == Some("assistant")
-                    && let Some(content) = value.get("content").and_then(Value::as_array)
-                {
-                    let mut chunk = String::new();
-                    for part in content {
-                        if let Some(piece) = part.get("text").and_then(Value::as_str) {
-                            chunk.push_str(piece);
-                        }
-                    }
-                    if !chunk.is_empty() {
-                        text.push_str(&chunk);
-                        on_content(&chunk);
-                    }
-                }
-            }
-            "error" => {
-                let message = value
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Codex CLI error");
-                return Err(message.to_string());
-            }
-            _ => {}
-        }
+    let mut answer = ChatResponse::default();
+    let exit = CLI.run(&mut command, cancel, |event| {
+        apply_cli_event(event, &mut answer, on_content)
+    })?;
+    if !exit.status.success() {
+        return Err(format!(
+            "Codex CLI exited with {}: {}",
+            exit.status, exit.stderr
+        ));
     }
-
-    let status = process.wait().map_err(|error| error.to_string())?;
-    if cancel.load(Ordering::Relaxed) {
-        return Err("Stopped.".to_string());
+    if answer.text.trim().is_empty() {
+        return Err(format!("Codex CLI returned no answer. {}", exit.stderr));
     }
-    let stderr = stderr
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default();
-    if !status.success() {
-        return Err(format!("Codex CLI exited with {status}: {}", stderr.trim()));
-    }
-    if text.trim().is_empty() {
-        return Err(format!("Codex CLI returned no answer. {}", stderr.trim()));
-    }
-
-    let sources = research::extract_sources(&text);
-    Ok(ChatResponse {
-        text,
-        sources,
-        web_searches,
-    })
+    answer.sources = research::extract_sources(&answer.text);
+    Ok(answer)
 }
 
-fn transcript(messages: &[ChatMessage]) -> String {
-    let mut out = String::new();
-    for message in messages {
-        let label = match message.role.as_str() {
-            "system" => "SYSTEM",
-            "assistant" => "ASSISTANT",
-            _ => "USER",
-        };
-        out.push_str(label);
-        out.push_str(":\n");
-        out.push_str(&message.content);
-        out.push_str("\n\n");
+fn apply_cli_event(
+    value: &Value,
+    answer: &mut ChatResponse,
+    on_content: &mut impl FnMut(&str),
+) -> Result<(), String> {
+    let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "item.completed" => {
+            let item = value.get("item").unwrap_or(&Value::Null);
+            let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+            if item_type == "agent_message" {
+                if let Some(message) = item.get("text").and_then(Value::as_str)
+                    && !message.is_empty()
+                {
+                    answer.text.push_str(message);
+                    on_content(message);
+                }
+            } else if item_type.contains("web_search") {
+                answer.web_searches += 1;
+            }
+        }
+        "message" => {
+            if value.get("role").and_then(Value::as_str) == Some("assistant")
+                && let Some(content) = value.get("content").and_then(Value::as_array)
+            {
+                let mut chunk = String::new();
+                for part in content {
+                    if let Some(piece) = part.get("text").and_then(Value::as_str) {
+                        chunk.push_str(piece);
+                    }
+                }
+                if !chunk.is_empty() {
+                    answer.text.push_str(&chunk);
+                    on_content(&chunk);
+                }
+            }
+        }
+        "error" => {
+            let message = value
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("Codex CLI error");
+            return Err(message.to_string());
+        }
+        _ => {}
     }
-    out.push_str(
-        "Answer the final USER message using the conversation above. Cite web sources as \
-         [domain](url).",
-    );
-    out
+    Ok(())
 }
 
 async fn stream_direct<F>(
@@ -377,67 +295,24 @@ where
         ));
     }
 
-    let mut buffer = LineBuffer::default();
-    let mut text = String::new();
-    let mut sources: Vec<AiSource> = Vec::new();
-    let mut web_searches = 0u32;
-
-    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("Stopped.".to_string());
-        }
-        for line in buffer.push(&chunk) {
-            process_sse_line(
-                &line,
-                &mut text,
-                &mut sources,
-                &mut web_searches,
-                &mut on_content,
-            )?;
-        }
-    }
-    if let Some(line) = buffer.finish() {
-        process_sse_line(
-            &line,
-            &mut text,
-            &mut sources,
-            &mut web_searches,
-            &mut on_content,
-        )?;
-    }
-
-    if text.trim().is_empty() {
+    let mut answer = ChatResponse::default();
+    lines::read_events(response, &cancel, |event| {
+        apply_event(event, &mut answer, &mut on_content)
+    })
+    .await?;
+    if answer.text.trim().is_empty() {
         return Err("Codex returned no answer. Try again.".to_string());
     }
-    let sources = research::merge_sources(sources, research::extract_sources(&text));
-    Ok(ChatResponse {
-        text,
-        sources,
-        web_searches,
-    })
+    let cited = research::extract_sources(&answer.text);
+    answer.sources = research::merge_sources(answer.sources, cited);
+    Ok(answer)
 }
 
-fn process_sse_line<F>(
-    line: &str,
-    text: &mut String,
-    sources: &mut Vec<AiSource>,
-    web_searches: &mut u32,
-    on_content: &mut F,
-) -> Result<(), String>
-where
-    F: FnMut(&str),
-{
-    let line = line.trim();
-    let Some(data) = line.strip_prefix("data:") else {
-        return Ok(());
-    };
-    let data = data.trim();
-    if data == "[DONE]" {
-        return Ok(());
-    }
-    let Ok(value) = serde_json::from_str::<Value>(data) else {
-        return Ok(());
-    };
+fn apply_event(
+    value: &Value,
+    answer: &mut ChatResponse,
+    on_content: &mut impl FnMut(&str),
+) -> Result<(), String> {
     let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
 
     match kind {
@@ -445,17 +320,17 @@ where
             if let Some(delta) = value.get("delta").and_then(Value::as_str)
                 && !delta.is_empty()
             {
-                text.push_str(delta);
+                answer.text.push_str(delta);
                 on_content(delta);
             }
         }
         "response.web_search_call.completed" => {
-            *web_searches += 1;
+            answer.web_searches += 1;
         }
         "response.output_item.done" => {
             let item = value.get("item").unwrap_or(&Value::Null);
-            collect_search_call_sources(item, sources);
-            collect_message_sources(item, sources);
+            collect_search_call_sources(item, answer);
+            collect_message_sources(item, answer);
         }
         "response.completed" => {
             if let Some(response) = value.get("response") {
@@ -465,7 +340,7 @@ where
                     .into_iter()
                     .flatten()
                 {
-                    collect_search_call_sources(item, sources);
+                    collect_search_call_sources(item, answer);
                 }
                 if let Some(requests) = response
                     .get("tool_usage")
@@ -473,7 +348,7 @@ where
                     .and_then(|search| search.get("num_requests"))
                     .and_then(Value::as_u64)
                 {
-                    *web_searches = requests as u32;
+                    answer.web_searches = requests as u32;
                 }
             }
         }
@@ -494,7 +369,7 @@ where
     Ok(())
 }
 
-fn collect_search_call_sources(item: &Value, sources: &mut Vec<AiSource>) {
+fn collect_search_call_sources(item: &Value, answer: &mut ChatResponse) {
     if item.get("type").and_then(Value::as_str) != Some("web_search_call") {
         return;
     }
@@ -518,17 +393,15 @@ fn collect_search_call_sources(item: &Value, sources: &mut Vec<AiSource>) {
             .and_then(Value::as_str)
             .unwrap_or(url)
             .to_string();
-        if !sources.iter().any(|existing| existing.url == url) {
-            sources.push(AiSource {
-                title,
-                url: url.to_string(),
-            });
-        }
+        answer.add_source(AiSource {
+            title,
+            url: url.to_string(),
+        });
     }
 }
 
 /// The Responses API attaches `url_citation` annotations to the final message.
-fn collect_message_sources(item: &Value, sources: &mut Vec<AiSource>) {
+fn collect_message_sources(item: &Value, answer: &mut ChatResponse) {
     for content in item
         .get("content")
         .and_then(Value::as_array)
@@ -553,12 +426,10 @@ fn collect_message_sources(item: &Value, sources: &mut Vec<AiSource>) {
                 .and_then(Value::as_str)
                 .unwrap_or(url)
                 .to_string();
-            if !sources.iter().any(|existing| existing.url == url) {
-                sources.push(AiSource {
-                    title,
-                    url: url.to_string(),
-                });
-            }
+            answer.add_source(AiSource {
+                title,
+                url: url.to_string(),
+            });
         }
     }
 }
@@ -568,13 +439,6 @@ async fn post_responses(
     account_id: Option<&str>,
     request: &ChatRequest,
 ) -> Result<reqwest::Response, String> {
-    let instructions = request
-        .messages
-        .iter()
-        .filter(|message| message.role == "system")
-        .map(|message| message.content.as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n");
     let input = request
         .messages
         .iter()
@@ -594,7 +458,7 @@ async fn post_responses(
         .collect::<Vec<_>>();
     let mut body = json!({
         "model": request.model,
-        "instructions": instructions,
+        "instructions": request.system(),
         "input": input,
         "stream": true,
         "store": false,
@@ -627,146 +491,10 @@ async fn post_responses(
     builder.send().await.map_err(|error| error.to_string())
 }
 
-struct AuthFile {
-    path: PathBuf,
-    value: Value,
-}
-
-fn read_auth() -> Result<AuthFile, String> {
-    let path = auth_path().ok_or_else(|| "HOME is not set.".to_string())?;
-    let raw = std::fs::read_to_string(&path).map_err(|_| {
-        "No ~/.codex/auth.json found. Install Codex and run `codex login` first.".to_string()
-    })?;
-    let value: Value = serde_json::from_str(&raw)
-        .map_err(|error| format!("Could not parse ~/.codex/auth.json: {error}"))?;
-    Ok(AuthFile { path, value })
-}
-
-fn token(value: &Value, key: &str) -> Option<String> {
-    value
-        .get("tokens")
-        .and_then(|tokens| tokens.get(key))
-        .and_then(Value::as_str)
-        .filter(|token| !token.is_empty())
-        .map(str::to_string)
-}
-
-fn resolve_account_id(auth: &AuthFile, access: &str) -> Option<String> {
-    token(&auth.value, "account_id")
-        .or_else(|| {
-            token(&auth.value, "id_token")
-                .as_deref()
-                .and_then(account_id_from_id_token)
-        })
-        .or_else(|| account_id_from_id_token(access))
-}
-
-fn account_id_from_id_token(id_token: &str) -> Option<String> {
-    let payload = jwt_payload(id_token)?;
-    payload
-        .get("https://api.openai.com/auth")
-        .and_then(|auth| auth.get("chatgpt_account_id"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-}
-
-fn jwt_payload(token: &str) -> Option<Value> {
-    let payload = token.split('.').nth(1)?;
-    let bytes = URL_SAFE_NO_PAD.decode(payload).ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
-fn token_expiry(token: &str) -> Option<i64> {
-    jwt_payload(token)?.get("exp").and_then(Value::as_i64)
-}
-
-async fn ensure_fresh_access(auth: &mut AuthFile) -> Result<String, String> {
-    let access = token(&auth.value, "access_token")
-        .ok_or_else(|| "~/.codex/auth.json has no access token. Run `codex login`.".to_string())?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(0);
-    if token_expiry(&access).is_some_and(|expiry| expiry > now + 120) {
-        return Ok(access);
-    }
-    refresh_access(auth).await
-}
-
-async fn refresh_access(auth: &mut AuthFile) -> Result<String, String> {
-    let refresh = token(&auth.value, "refresh_token")
-        .ok_or_else(|| "Codex login has expired. Run `codex login` again.".to_string())?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|error| error.to_string())?;
-    let response = client
-        .post(TOKEN_URL)
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh.as_str()),
-            ("client_id", CLIENT_ID),
-        ])
-        .send()
-        .await
-        .map_err(|error| error.to_string())?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let raw = response.text().await.unwrap_or_default();
-        return Err(format!(
-            "Could not refresh the Codex login (HTTP {status}). Run `codex login` again. {}",
-            raw.chars().take(400).collect::<String>()
-        ));
-    }
-    let tokens: Value = response.json().await.map_err(|error| error.to_string())?;
-    let access = tokens
-        .get("access_token")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "Codex refresh returned no access token.".to_string())?
-        .to_string();
-
-    if !auth.value.get("tokens").is_some_and(Value::is_object) {
-        auth.value["tokens"] = json!({});
-    }
-    auth.value["tokens"]["access_token"] = json!(access);
-    if let Some(refresh) = tokens.get("refresh_token").and_then(Value::as_str) {
-        auth.value["tokens"]["refresh_token"] = json!(refresh);
-    }
-    if let Some(id_token) = tokens.get("id_token").and_then(Value::as_str) {
-        auth.value["tokens"]["id_token"] = json!(id_token);
-    }
-    let raw = serde_json::to_string_pretty(&auth.value).map_err(|error| error.to_string())?;
-    replace_private_file(&auth.path, &raw)
-        .map_err(|error| format!("Could not save refreshed Codex login: {error}"))?;
-    eprintln!("[onlyleague] codex: refreshed ChatGPT access token");
-    Ok(access)
-}
-
-/// Replace a secret file in one step, so an interrupted write cannot leave it half-written.
-fn replace_private_file(path: &Path, contents: &str) -> std::io::Result<()> {
-    // Follow a symlinked auth.json instead of replacing the link.
-    let path = std::fs::canonicalize(path)?;
-    let temporary = path.with_extension(format!("onlyleague-{}.tmp", std::process::id()));
-    let _ = std::fs::remove_file(&temporary);
-    let result = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)
-        .and_then(|mut file| {
-            file.write_all(contents.as_bytes())?;
-            file.sync_all()
-        })
-        .and_then(|()| std::fs::rename(&temporary, &path));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai::ChatMessage;
 
     #[test]
     fn choosing_the_cli_without_codex_installed_is_not_a_crash() {
@@ -779,38 +507,21 @@ mod tests {
 
     #[test]
     fn reads_citations_and_search_sources_from_responses_events() {
-        let mut text = String::new();
-        let mut sources = Vec::new();
-        let mut searches = 0;
-        for line in [
-            r#"data: {"type":"response.output_item.done","item":{"type":"web_search_call","action":{"type":"search","sources":[{"type":"url","url":"https://u.gg/a"}]}}}"#,
-            r#"data: {"type":"response.output_item.done","item":{"type":"message","content":[{"type":"output_text","text":"x","annotations":[{"type":"url_citation","start_index":0,"end_index":1,"url":"https://u.gg/b","title":"B"}]}]}}"#,
+        let mut answer = ChatResponse::default();
+        for event in [
+            r#"{"type":"response.output_item.done","item":{"type":"web_search_call","action":{"type":"search","sources":[{"type":"url","url":"https://u.gg/a"}]}}}"#,
+            r#"{"type":"response.output_item.done","item":{"type":"message","content":[{"type":"output_text","text":"x","annotations":[{"type":"url_citation","start_index":0,"end_index":1,"url":"https://u.gg/b","title":"B"}]}]}}"#,
         ] {
-            process_sse_line(line, &mut text, &mut sources, &mut searches, &mut |_| {}).unwrap();
+            let event = serde_json::from_str(event).unwrap();
+            apply_event(&event, &mut answer, &mut |_| {}).unwrap();
         }
-        let urls: Vec<_> = sources.iter().map(|source| source.url.as_str()).collect();
+        let urls: Vec<_> = answer
+            .sources
+            .iter()
+            .map(|source| source.url.as_str())
+            .collect();
         assert_eq!(urls, ["https://u.gg/a", "https://u.gg/b"]);
-        assert_eq!(sources[1].title, "B");
-    }
-
-    #[test]
-    fn login_file_is_replaced_whole_and_stays_private() {
-        use std::os::unix::fs::PermissionsExt;
-        let directory =
-            std::env::temp_dir().join(format!("onlyleague-auth-test-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let real = directory.join("real.json");
-        let link = directory.join("auth.json");
-        std::fs::write(&real, "old").unwrap();
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-
-        replace_private_file(&link, "new").unwrap();
-
-        assert_eq!(std::fs::read_to_string(&real).unwrap(), "new");
-        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
-        assert_eq!(real.metadata().unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 2);
-        std::fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(answer.sources[1].title, "B");
     }
 
     #[test]
@@ -820,20 +531,10 @@ mod tests {
             ChatMessage::user("question"),
             ChatMessage::assistant("answer"),
         ];
-        let text = transcript(&messages);
+        let text = transcript(&messages, CLOSING);
         assert!(text.contains("SYSTEM:\nrules"));
         assert!(text.contains("USER:\nquestion"));
         assert!(text.contains("ASSISTANT:\nanswer"));
-    }
-
-    #[test]
-    fn decodes_jwt_payload() {
-        // {"exp": 123, "https://api.openai.com/auth":{"chatgpt_account_id":"abc"}}
-        let payload = URL_SAFE_NO_PAD
-            .encode(br#"{"exp":123,"https://api.openai.com/auth":{"chatgpt_account_id":"abc"}}"#);
-        let token = format!("header.{payload}.signature");
-        assert_eq!(token_expiry(&token), Some(123));
-        assert_eq!(account_id_from_id_token(&token).as_deref(), Some("abc"));
     }
 
     #[test]

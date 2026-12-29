@@ -1,53 +1,36 @@
-use crate::ai::lines::LineBuffer;
-use crate::ai::{AiSource, ChatMessage};
+use crate::ai::lines;
+use crate::ai::{AiSource, ChatRequest, ChatResponse};
 use serde_json::{Value, json};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 const ENDPOINT: &str = "https://openrouter.ai/api/v1/chat/completions";
 
-#[derive(Debug, Clone, Copy)]
-pub struct StreamOptions {
-    pub web: bool,
-    pub max_tokens: u32,
-    pub reasoning_effort: Option<&'static str>,
-}
-
-#[derive(Debug, Clone)]
-pub struct StreamResult {
-    pub text: String,
-    pub sources: Vec<AiSource>,
-    /// Number of web searches the model performed via the server tool.
-    pub web_searches: u32,
-}
-
-/// Stream a chat completion from OpenRouter. Content deltas go to `on_content`, reasoning
-/// deltas (DeepSeek/other reasoning models) go to `on_reasoning`.
-pub async fn stream<F, G>(
+/// Stream a chat completion from OpenRouter.
+pub async fn stream<F>(
     api_key: &str,
-    model: &str,
-    messages: &[ChatMessage],
-    options: StreamOptions,
+    request: &ChatRequest,
+    cancel: Arc<AtomicBool>,
     mut on_content: F,
-    mut on_reasoning: G,
-) -> Result<StreamResult, String>
+) -> Result<ChatResponse, String>
 where
     F: FnMut(&str),
-    G: FnMut(&str),
 {
     // Explicit "high" effort keeps behavior consistent across providers; several models
     // default to max effort (MiniMax M4), which can consume the whole token budget. The
     // max_tokens cap must cover reasoning tokens + the visible answer.
     let mut body = json!({
-        "model": model,
-        "messages": messages,
+        "model": request.model,
+        "messages": request.messages,
         "stream": true,
-        "max_tokens": options.max_tokens,
+        "max_tokens": request.max_tokens,
         "temperature": 0.5
     });
-    if let Some(effort) = options.reasoning_effort {
+    if let Some(effort) = &request.reasoning_effort {
         body["reasoning"] = json!({ "effort": effort });
     }
-    if options.web {
+    if request.web {
         // Server tool: the model decides when/how often to search, and may search several
         // times when the first results are thin. Runs server-side in OpenRouter (Exa for
         // DeepSeek), so there is no client tool loop. `allowed_domains` is a filter, not a
@@ -70,7 +53,10 @@ where
         .build()
         .map_err(|error| error.to_string())?;
 
-    eprintln!("[onlyleague] openrouter: sending request model={model}");
+    eprintln!(
+        "[onlyleague] openrouter: sending request model={}",
+        request.model
+    );
     let response = client
         .post(ENDPOINT)
         .header(reqwest::header::AUTHORIZATION, format!("Bearer {api_key}"))
@@ -88,84 +74,28 @@ where
         return Err(format!("OpenRouter HTTP {status}: {raw}"));
     }
 
-    let mut buffer = LineBuffer::default();
-    let mut text = String::new();
-    let mut sources: Vec<AiSource> = Vec::new();
-    let mut web_searches = 0u32;
-    let mut response = response;
-    let mut saw_chunk = false;
-
-    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
-        if !saw_chunk {
-            saw_chunk = true;
-            eprintln!("[onlyleague] openrouter: first chunk received");
-        }
-        for line in buffer.push(&chunk) {
-            process_line(
-                &line,
-                &mut text,
-                &mut sources,
-                &mut web_searches,
-                &mut on_content,
-                &mut on_reasoning,
-            )?;
-        }
-    }
-
+    let mut answer = ChatResponse::default();
+    lines::read_events(response, &cancel, |event| {
+        apply_event(event, &mut answer, &mut on_content)
+    })
+    .await?;
     eprintln!(
         "[onlyleague] openrouter: stream done text={} sources={} web_searches={}",
-        text.len(),
-        sources.len(),
-        web_searches
+        answer.text.len(),
+        answer.sources.len(),
+        answer.web_searches
     );
-
-    if let Some(line) = buffer.finish() {
-        process_line(
-            &line,
-            &mut text,
-            &mut sources,
-            &mut web_searches,
-            &mut on_content,
-            &mut on_reasoning,
-        )?;
-    }
-
-    if text.trim().is_empty() {
+    if answer.text.trim().is_empty() {
         return Err("OpenRouter returned no response text. Try again.".to_string());
     }
-
-    Ok(StreamResult {
-        text,
-        sources,
-        web_searches,
-    })
+    Ok(answer)
 }
 
-fn process_line<F, G>(
-    line: &str,
-    text: &mut String,
-    sources: &mut Vec<AiSource>,
-    web_searches: &mut u32,
-    on_content: &mut F,
-    on_reasoning: &mut G,
-) -> Result<(), String>
-where
-    F: FnMut(&str),
-    G: FnMut(&str),
-{
-    let line = line.trim();
-    let Some(data) = line.strip_prefix("data:") else {
-        return Ok(());
-    };
-    let data = data.trim();
-    if data == "[DONE]" {
-        return Ok(());
-    }
-
-    let Ok(value) = serde_json::from_str::<Value>(data) else {
-        return Ok(());
-    };
-
+fn apply_event(
+    value: &Value,
+    answer: &mut ChatResponse,
+    on_content: &mut impl FnMut(&str),
+) -> Result<(), String> {
     if let Some(error) = value.get("error") {
         return Err(format!("OpenRouter error: {error}"));
     }
@@ -176,7 +106,7 @@ where
         .and_then(|details| details.get("web_search_requests"))
         .and_then(Value::as_u64)
     {
-        *web_searches = count as u32;
+        answer.web_searches = count as u32;
     }
 
     if let Some(reasoning) = value
@@ -209,22 +139,14 @@ where
     if let Some(content) = delta.get("content").and_then(Value::as_str)
         && !content.is_empty()
     {
-        text.push_str(content);
+        answer.text.push_str(content);
         on_content(content);
-    }
-
-    if let Some(reasoning) = delta.get("reasoning").and_then(Value::as_str)
-        && !reasoning.is_empty()
-    {
-        on_reasoning(reasoning);
     }
 
     if let Some(annotations) = delta.get("annotations").and_then(Value::as_array) {
         for annotation in annotations {
-            if let Some(source) = annotation_to_source(annotation)
-                && !sources.iter().any(|existing| existing.url == source.url)
-            {
-                sources.push(source);
+            if let Some(source) = annotation_to_source(annotation) {
+                answer.add_source(source);
             }
         }
     }
@@ -246,12 +168,47 @@ fn annotation_to_source(value: &Value) -> Option<AiSource> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai::ChatMessage;
 
-    fn messages(user: &str) -> Vec<ChatMessage> {
-        vec![
-            ChatMessage::system("You are a terse test assistant."),
-            ChatMessage::user(user),
-        ]
+    fn ask(
+        api_key: &str,
+        model: &str,
+        user: &str,
+        (web, max_tokens, effort): (bool, u32, Option<&str>),
+        on_content: impl FnMut(&str),
+    ) -> ChatResponse {
+        let request = ChatRequest {
+            model: model.to_string(),
+            messages: vec![
+                ChatMessage::system("You are a terse test assistant."),
+                ChatMessage::user(user),
+            ],
+            max_tokens,
+            reasoning_effort: effort.map(str::to_string),
+            web,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        tauri::async_runtime::block_on(stream(api_key, &request, cancel, on_content)).unwrap()
+    }
+
+    #[test]
+    fn reads_text_sources_and_search_count_from_events() {
+        let mut answer = ChatResponse::default();
+        let mut streamed = String::new();
+        let citation = json!({ "url_citation": { "url": "https://u.gg/a", "title": "A" } });
+        for event in [
+            json!({ "choices": [{ "delta": { "content": "Build ", "reasoning": "hmm" } }] }),
+            json!({ "choices": [{ "delta": { "content": "Luden", "annotations": [citation, citation] } }] }),
+            json!({ "usage": { "server_tool_use_details": { "web_search_requests": 2 } } }),
+        ] {
+            apply_event(&event, &mut answer, &mut |token| streamed.push_str(token)).unwrap();
+        }
+        assert_eq!(answer.text, "Build Luden");
+        assert_eq!(streamed, answer.text);
+        assert_eq!(answer.sources.len(), 1);
+        assert_eq!(answer.web_searches, 2);
+        let error = json!({ "error": { "message": "no credit" } });
+        assert!(apply_event(&error, &mut answer, &mut |_| {}).is_err());
     }
 
     #[test]
@@ -259,19 +216,13 @@ mod tests {
     fn live_stream_smoke() {
         let api_key = crate::keychain::import_from_opencode().unwrap();
         let mut streamed = String::new();
-        let result = tauri::async_runtime::block_on(stream(
+        let result = ask(
             &api_key,
             "deepseek/deepseek-v4.1-flash-1017",
-            &messages("Reply with exactly: OK"),
-            StreamOptions {
-                web: false,
-                max_tokens: 200,
-                reasoning_effort: None,
-            },
+            "Reply with exactly: OK",
+            (false, 200, None),
             |token| streamed.push_str(token),
-            |_| {},
-        ))
-        .unwrap();
+        );
 
         assert!(result.text.contains("OK"));
         assert_eq!(result.text, streamed);
@@ -283,22 +234,14 @@ mod tests {
         let api_key = crate::keychain::load()
             .or_else(|| crate::keychain::import_from_opencode().ok())
             .expect("an OpenRouter key in the Keychain");
-        let result = tauri::async_runtime::block_on(stream(
+        let result = ask(
             &api_key,
             "deepseek/deepseek-v4.1-flash-1017",
-            &messages(
-                "What is the best first core item for Ahri mid on the current patch? \
+            "What is the best first core item for Ahri mid on the current patch? \
                  Answer in one sentence with a source.",
-            ),
-            StreamOptions {
-                web: true,
-                max_tokens: 800,
-                reasoning_effort: None,
-            },
+            (true, 800, None),
             |_| {},
-            |_| {},
-        ))
-        .unwrap();
+        );
 
         assert!(!result.text.trim().is_empty());
         assert!(
@@ -317,22 +260,14 @@ mod tests {
         let api_key = crate::keychain::load()
             .or_else(|| crate::keychain::import_from_opencode().ok())
             .expect("an OpenRouter key in the Keychain");
-        let result = tauri::async_runtime::block_on(stream(
+        let result = ask(
             &api_key,
             "google/gemini-3.8-flash",
-            &messages(
-                "What is the best first core item for Ahri mid on patch 16.23.1? \
+            "What is the best first core item for Ahri mid on patch 16.23.1? \
                  Answer in one short sentence with a source.",
-            ),
-            StreamOptions {
-                web: true,
-                max_tokens: 6000,
-                reasoning_effort: Some("high"),
-            },
+            (true, 6000, Some("high")),
             |_| {},
-            |_| {},
-        ))
-        .unwrap();
+        );
 
         assert!(!result.text.trim().is_empty());
         assert!(
@@ -351,22 +286,14 @@ mod tests {
         let api_key = crate::keychain::load()
             .or_else(|| crate::keychain::import_from_opencode().ok())
             .expect("an OpenRouter key in the Keychain");
-        let result = tauri::async_runtime::block_on(stream(
+        let result = ask(
             &api_key,
             "minimax/minimax-m4",
-            &messages(
-                "What is the best first core item for Ahri mid on patch 16.23.1? \
+            "What is the best first core item for Ahri mid on patch 16.23.1? \
                  Answer in one short sentence with a source.",
-            ),
-            StreamOptions {
-                web: true,
-                max_tokens: 6000,
-                reasoning_effort: Some("high"),
-            },
+            (true, 6000, Some("high")),
             |_| {},
-            |_| {},
-        ))
-        .unwrap();
+        );
 
         assert!(!result.text.trim().is_empty());
         assert!(

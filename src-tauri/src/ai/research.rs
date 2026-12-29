@@ -49,13 +49,7 @@ pub struct Research {
 /// `auto` uses OpenRouter's server-side search for OpenRouter and native provider
 /// search for Codex/Claude. Explicit `exa`/`parallel`/`firecrawl` modes use a direct
 /// search API so every provider can share the same research.
-pub async fn gather(
-    provider: &str,
-    mode: &str,
-    api_key: Option<&str>,
-    query: &str,
-    patch: &str,
-) -> Research {
+pub async fn gather(mode: &str, api_key: Option<&str>, query: &str, patch: &str) -> Research {
     let mode = mode.trim().to_ascii_lowercase();
     if mode == "off" {
         return Research::default();
@@ -74,14 +68,9 @@ pub async fn gather(
         };
     }
 
-    // `auto`, `native`, and `openrouter` are native-search modes.
-    let native = match provider {
-        "openrouter" => matches!(mode.as_str(), "auto" | "openrouter" | "native"),
-        "codex" | "claude-code" => matches!(mode.as_str(), "auto" | "native" | "openrouter"),
-        _ => false,
-    };
+    // `auto`, `native`, and `openrouter` all mean the provider's own search.
     Research {
-        native,
+        native: matches!(mode.as_str(), "auto" | "native" | "openrouter"),
         ..Research::default()
     }
 }

@@ -1,12 +1,10 @@
 use crate::ai::{
-    AiSource, AiState, AiStatus, AiTurn, ChatMessage, ChatRequest, ChatResponse, DEFAULT_FOLLOW_UP,
-    OpenRouterStatus, ProviderStatus, claude_code, codex, mask_key,
-    openrouter::{self, StreamOptions},
-    research,
+    AiSource, AiState, AiStatus, AiTurn, ChatMessage, ChatRequest, DEFAULT_FOLLOW_UP,
+    OpenRouterStatus, mask_key, provider::Provider, research,
 };
 use crate::cache;
 use crate::liveclient::LivePlayer;
-use crate::settings::{DEFAULT_CODEX_MODEL, DEFAULT_MODEL, Settings};
+use crate::settings::Settings;
 use crate::state::{self, AppState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -62,14 +60,6 @@ pub fn status(app: &AppHandle) -> OpenRouterStatus {
     }
 }
 
-pub fn codex_status(transport: &str) -> ProviderStatus {
-    codex::status(transport)
-}
-
-pub fn claude_status() -> ProviderStatus {
-    claude_code::status()
-}
-
 pub fn search_status(app: &AppHandle) -> crate::ai::SearchStatus {
     match state::search_key(app) {
         Some(key) => crate::ai::SearchStatus {
@@ -90,18 +80,20 @@ pub fn start(app: &AppHandle, style: String, note: String) -> Result<(), String>
         .lock()
         .expect("settings lock")
         .clone();
-    let (provider, model) = provider_and_model(&settings);
-    ensure_provider_ready(app, &settings, &provider)?;
+    let provider = settings.provider;
+    let model = provider.model(&settings);
+    provider.ensure_ready(app, &settings)?;
 
     let context = gather_context(app, &style, &note)?;
-    let request = build_request(app, &settings, &provider, &model, &context, &style, &note)?;
+    let request = build_request(app, &settings, provider, &model, &context, &style, &note)?;
     eprintln!(
-        "[onlyleague] AI request start: provider={provider} model={model} style={style} note={note}"
+        "[onlyleague] AI request start: provider={} model={model} style={style} note={note}",
+        provider.as_str()
     );
 
     let cancel = app.state::<AppState>().begin_ai(|ai| {
         *ai = AiState {
-            provider: provider.clone(),
+            provider,
             style: style.clone(),
             note: note.clone(),
             ..AiState::default()
@@ -115,7 +107,6 @@ pub fn start(app: &AppHandle, style: String, note: String) -> Result<(), String>
     state::emit(app);
 
     let app_for_task = app.clone();
-    let provider_for_task = provider.clone();
     let handle = tauri::async_runtime::spawn(async move {
         if request.cache_allowed
             && let Some(path) = &request.cache_path
@@ -125,7 +116,7 @@ pub fn start(app: &AppHandle, style: String, note: String) -> Result<(), String>
             finish_initial(
                 &app_for_task,
                 &cancel,
-                &provider_for_task,
+                provider,
                 &request,
                 cached.text,
                 cached.sources,
@@ -143,7 +134,6 @@ pub fn start(app: &AppHandle, style: String, note: String) -> Result<(), String>
             note.trim(),
         );
         let research = research::gather(
-            &provider_for_task,
             &settings.web_search,
             search_key.as_deref(),
             &query,
@@ -168,14 +158,15 @@ pub fn start(app: &AppHandle, style: String, note: String) -> Result<(), String>
             web: research.native,
         };
 
-        let result = run_provider(
-            &app_for_task,
-            &provider_for_task,
-            &chat_request,
-            cancel.clone(),
-            stream_to(&app_for_task, &cancel, "build-stream"),
-        )
-        .await;
+        let result = provider
+            .stream(
+                &app_for_task,
+                &settings,
+                &chat_request,
+                cancel.clone(),
+                stream_to(&app_for_task, &cancel, "build-stream"),
+            )
+            .await;
 
         if cancel.load(Ordering::SeqCst) {
             return;
@@ -206,7 +197,7 @@ pub fn start(app: &AppHandle, style: String, note: String) -> Result<(), String>
                 finish_initial(
                     &app_for_task,
                     &cancel,
-                    &provider_for_task,
+                    provider,
                     &request,
                     output.text,
                     sources,
@@ -215,7 +206,7 @@ pub fn start(app: &AppHandle, style: String, note: String) -> Result<(), String>
             }
             Err(error) => {
                 eprintln!("[onlyleague] AI build failed: {error}");
-                fail_initial(&app_for_task, &cancel, &provider_for_task, &request, &error);
+                fail_initial(&app_for_task, &cancel, provider, &request, &error);
             }
         }
     });
@@ -237,8 +228,9 @@ pub fn start_follow_up(app: &AppHandle, question: String) -> Result<(), String> 
         .lock()
         .expect("settings lock")
         .clone();
-    let (provider, model) = provider_and_model(&settings);
-    ensure_provider_ready(app, &settings, &provider)?;
+    let provider = settings.provider;
+    let model = provider.model(&settings);
+    provider.ensure_ready(app, &settings)?;
 
     let (initial, turns, style) = {
         let state = app.state::<AppState>();
@@ -254,7 +246,7 @@ pub fn start_follow_up(app: &AppHandle, question: String) -> Result<(), String> 
     let history_limit = settings.history_limit.max(1);
 
     let cancel = app.state::<AppState>().begin_ai(|ai| {
-        ai.provider = provider.clone();
+        ai.provider = provider;
         ai.pending_question = Some(question.clone());
         ai.streaming_text.clear();
         ai.error = None;
@@ -267,7 +259,6 @@ pub fn start_follow_up(app: &AppHandle, question: String) -> Result<(), String> 
     state::emit(app);
 
     let app_for_task = app.clone();
-    let provider_for_task = provider.clone();
     let question_for_task = question.clone();
     let handle = tauri::async_runtime::spawn(async move {
         let search_key = state::search_key(&app_for_task);
@@ -279,7 +270,6 @@ pub fn start_follow_up(app: &AppHandle, question: String) -> Result<(), String> 
             &question_for_task,
         );
         let research = research::gather(
-            &provider_for_task,
             &settings.web_search,
             search_key.as_deref(),
             &query,
@@ -309,14 +299,15 @@ pub fn start_follow_up(app: &AppHandle, question: String) -> Result<(), String> 
             web: research.native,
         };
 
-        let result = run_provider(
-            &app_for_task,
-            &provider_for_task,
-            &chat_request,
-            cancel.clone(),
-            stream_to(&app_for_task, &cancel, "chat-stream"),
-        )
-        .await;
+        let result = provider
+            .stream(
+                &app_for_task,
+                &settings,
+                &chat_request,
+                cancel.clone(),
+                stream_to(&app_for_task, &cancel, "chat-stream"),
+            )
+            .await;
 
         match result {
             Ok(output) => {
@@ -330,7 +321,7 @@ pub fn start_follow_up(app: &AppHandle, question: String) -> Result<(), String> 
                 finish_follow_up(
                     &app_for_task,
                     &cancel,
-                    &provider_for_task,
+                    provider,
                     &question_for_task,
                     output.text,
                     sources,
@@ -339,13 +330,7 @@ pub fn start_follow_up(app: &AppHandle, question: String) -> Result<(), String> 
             }
             Err(error) => {
                 eprintln!("[onlyleague] AI follow-up failed: {error}");
-                fail_follow_up(
-                    &app_for_task,
-                    &cancel,
-                    &provider_for_task,
-                    &question_for_task,
-                    &error,
-                );
+                fail_follow_up(&app_for_task, &cancel, provider, &question_for_task, &error);
             }
         }
     });
@@ -370,70 +355,10 @@ fn stream_to(
     }
 }
 
-fn ensure_provider_ready(
-    app: &AppHandle,
-    settings: &Settings,
-    provider: &str,
-) -> Result<(), String> {
-    match provider {
-        "openrouter" => state::openrouter_key(app)
-            .map(|_| ())
-            .ok_or_else(|| "OpenRouter is not connected. Add a key in Settings.".to_string()),
-        "codex" => {
-            let status = codex::status(&settings.codex_transport);
-            if !status.available {
-                return Err(status.hint);
-            }
-            if !status.logged_in {
-                return Err(status.hint);
-            }
-            Ok(())
-        }
-        "claude-code" => {
-            let status = claude_code::status();
-            if !status.available {
-                return Err(status.hint);
-            }
-            if !status.logged_in {
-                return Err(status.hint);
-            }
-            Ok(())
-        }
-        _ => Err(format!("Unknown AI provider: {provider}")),
-    }
-}
-
-fn provider_and_model(settings: &Settings) -> (String, String) {
-    let provider = match settings.provider.trim().to_ascii_lowercase().as_str() {
-        "codex" => "codex",
-        "claude-code" | "claude" => "claude-code",
-        _ => "openrouter",
-    }
-    .to_string();
-    let model = match provider.as_str() {
-        "codex" => {
-            if settings.model_codex.trim().is_empty() {
-                DEFAULT_CODEX_MODEL.to_string()
-            } else {
-                settings.model_codex.trim().to_string()
-            }
-        }
-        "claude-code" => settings.model_claude.trim().to_string(),
-        _ => {
-            if settings.model.trim().is_empty() {
-                DEFAULT_MODEL.to_string()
-            } else {
-                settings.model.trim().to_string()
-            }
-        }
-    };
-    (provider, model)
-}
-
 fn build_request(
     app: &AppHandle,
     settings: &Settings,
-    provider: &str,
+    provider: Provider,
     model: &str,
     context: &Context,
     style: &str,
@@ -458,7 +383,7 @@ fn build_request(
 /// Everything that can change the answer has to be part of the key.
 fn cache_key(
     context: &Context,
-    provider: &str,
+    provider: Provider,
     model: &str,
     web_search: &str,
     style: &str,
@@ -488,7 +413,7 @@ fn cache_key(
         note.trim(),
         enemy_list.join(","),
         context.phase,
-        provider,
+        provider.as_str(),
         model,
         web_search
     )
@@ -811,58 +736,10 @@ fn research_query(champion: &str, role: &str, patch: &str, style: &str, question
     query
 }
 
-async fn run_provider<F>(
-    app: &AppHandle,
-    provider: &str,
-    request: &ChatRequest,
-    cancel: Arc<AtomicBool>,
-    mut on_content: F,
-) -> Result<ChatResponse, String>
-where
-    F: FnMut(&str) + Send + 'static,
-{
-    match provider {
-        "openrouter" => {
-            let api_key = state::openrouter_key(app)
-                .ok_or_else(|| "OpenRouter is not connected. Add a key in Settings.".to_string())?;
-            let result = openrouter::stream(
-                &api_key,
-                &request.model,
-                &request.messages,
-                StreamOptions {
-                    web: request.web,
-                    max_tokens: request.max_tokens,
-                    reasoning_effort: Some(REASONING_EFFORT),
-                },
-                |token| on_content(token),
-                |_| {},
-            )
-            .await?;
-            Ok(ChatResponse {
-                text: result.text,
-                sources: result.sources,
-                web_searches: result.web_searches,
-            })
-        }
-        "codex" => {
-            let transport = app
-                .state::<AppState>()
-                .settings
-                .lock()
-                .expect("settings lock")
-                .codex_transport
-                .clone();
-            codex::stream(request, &transport, cancel, on_content).await
-        }
-        "claude-code" => claude_code::stream(request, cancel, on_content).await,
-        _ => Err(format!("Unknown AI provider: {provider}")),
-    }
-}
-
 fn finish_initial(
     app: &AppHandle,
     cancel: &AtomicBool,
-    provider: &str,
+    provider: Provider,
     request: &BuildRequest,
     text: String,
     sources: Vec<AiSource>,
@@ -870,7 +747,7 @@ fn finish_initial(
 ) {
     let current = app.state::<AppState>().update_ai(cancel, |ai| {
         ai.status = AiStatus::Done;
-        ai.provider = provider.to_string();
+        ai.provider = provider;
         ai.style = request.style.clone();
         ai.text = text.clone();
         ai.sources = sources.clone();
@@ -897,7 +774,7 @@ fn finish_initial(
 fn fail_initial(
     app: &AppHandle,
     cancel: &AtomicBool,
-    provider: &str,
+    provider: Provider,
     request: &BuildRequest,
     message: &str,
 ) {
@@ -920,7 +797,7 @@ fn fail_initial(
 fn finish_follow_up(
     app: &AppHandle,
     cancel: &AtomicBool,
-    provider: &str,
+    provider: Provider,
     question: &str,
     answer: String,
     sources: Vec<AiSource>,
@@ -935,7 +812,7 @@ fn finish_follow_up(
             at: now_secs(),
         });
         ai.status = AiStatus::Done;
-        ai.provider = provider.to_string();
+        ai.provider = provider;
         ai.error = None;
         ai.pending_question = None;
         ai.streaming_text.clear();
@@ -958,7 +835,7 @@ fn finish_follow_up(
 fn fail_follow_up(
     app: &AppHandle,
     cancel: &AtomicBool,
-    provider: &str,
+    provider: Provider,
     question: &str,
     message: &str,
 ) {
@@ -1074,7 +951,7 @@ mod tests {
             value: context(),
             state: context(),
         };
-        let key = |web: &str| cache_key(&context, "openrouter", "model", web, "AP", "");
+        let key = |web: &str| cache_key(&context, Provider::OpenRouter, "model", web, "AP", "");
         assert_eq!(key("auto"), key("auto"));
         assert_ne!(key("auto"), key("off"));
     }

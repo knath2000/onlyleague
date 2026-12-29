@@ -1,12 +1,15 @@
 pub mod claude_code;
 pub mod codex;
+pub mod codex_auth;
 pub mod lines;
 pub mod oauth;
 pub mod openrouter;
 pub mod orchestrate;
+pub mod provider;
 pub mod research;
 pub mod subprocess;
 
+use provider::Provider;
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_FOLLOW_UP: &str = "What should I buy next?";
@@ -70,11 +73,50 @@ pub struct ChatRequest {
     pub web: bool,
 }
 
+impl ChatRequest {
+    /// All system messages as one text, for providers that take instructions separately.
+    pub fn system(&self) -> String {
+        self.messages
+            .iter()
+            .filter(|message| message.role == "system")
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+}
+
+/// Flatten a conversation into one prompt for a CLI, ending with `closing`.
+pub fn transcript<'a>(
+    messages: impl IntoIterator<Item = &'a ChatMessage>,
+    closing: &str,
+) -> String {
+    let mut out = String::new();
+    for message in messages {
+        let label = match message.role.as_str() {
+            "system" => "SYSTEM",
+            "assistant" => "ASSISTANT",
+            _ => "USER",
+        };
+        out.push_str(&format!("{label}:\n{}\n\n", message.content));
+    }
+    out.push_str(closing);
+    out
+}
+
+/// A provider's answer. Adapters fill it in while the answer streams.
 #[derive(Debug, Clone, Default)]
 pub struct ChatResponse {
     pub text: String,
     pub sources: Vec<AiSource>,
     pub web_searches: u32,
+}
+
+impl ChatResponse {
+    fn add_source(&mut self, source: AiSource) {
+        if !self.sources.iter().any(|known| known.url == source.url) {
+            self.sources.push(source);
+        }
+    }
 }
 
 /// One completed follow-up exchange.
@@ -92,7 +134,7 @@ pub struct AiTurn {
 #[serde(rename_all = "camelCase")]
 pub struct AiState {
     pub status: AiStatus,
-    pub provider: String,
+    pub provider: Provider,
     pub style: String,
     /// The question typed with the initial build request, so Retry can send it again.
     pub note: String,
@@ -114,7 +156,7 @@ impl Default for AiState {
     fn default() -> Self {
         Self {
             status: AiStatus::Idle,
-            provider: crate::settings::DEFAULT_PROVIDER.to_string(),
+            provider: Provider::default(),
             style: String::new(),
             note: String::new(),
             text: String::new(),

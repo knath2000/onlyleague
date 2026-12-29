@@ -248,7 +248,7 @@ pub fn cancel_ai(app: &AppHandle) {
         }
         let question = ai.pending_question.clone();
         state.stop_ai(&mut ai, |ai| fail_ai(ai, "Stopped."));
-        let provider = ai.provider.clone();
+        let provider = ai.provider;
         let _ = match question {
             Some(question) => app.emit(
                 "chat-error",
