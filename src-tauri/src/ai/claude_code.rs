@@ -1,11 +1,14 @@
 use crate::ai::research;
+use crate::ai::subprocess::CliProcess;
 use crate::ai::{ChatMessage, ChatRequest, ChatResponse, ProviderStatus};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 pub fn status() -> ProviderStatus {
     let Some(path) = detect_cli() else {
@@ -99,16 +102,16 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = command.spawn().map_err(|error| {
-        format!("Could not start Claude Code: {error}. Run `claude` to log in first.")
-    })?;
-    let _watchdog =
-        crate::ai::subprocess::Watchdog::start(child.id(), std::time::Duration::from_secs(180));
-    let stdout = child
+    let mut process = CliProcess::spawn(&mut command, cancel.clone(), Duration::from_secs(180))
+        .map_err(|error| {
+            format!("Could not start Claude Code: {error}. Run `claude` to log in first.")
+        })?;
+    let stdout = process
+        .child
         .stdout
         .take()
         .ok_or_else(|| "Claude Code produced no output.".to_string())?;
-    let stderr = child.stderr.take().map(|stderr| {
+    let stderr = process.child.stderr.take().map(|stderr| {
         std::thread::spawn(move || {
             let mut buffer = String::new();
             let _ = BufReader::new(stderr).read_to_string(&mut buffer);
@@ -120,11 +123,10 @@ where
     let mut assistant_text = String::new();
     let mut final_result: Option<String> = None;
     let mut result_error: Option<String> = None;
-    let mut web_searches = 0u32;
+    let mut searches = HashSet::new();
 
     for line in BufReader::new(stdout).lines() {
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
             return Err("Stopped.".to_string());
         }
         let Ok(line) = line else { continue };
@@ -139,18 +141,9 @@ where
             "stream_event" => {
                 let event = value.get("event").unwrap_or(&Value::Null);
                 if event.get("type").and_then(Value::as_str) == Some("content_block_start")
-                    && event
-                        .get("content_block")
-                        .and_then(|block| block.get("type"))
-                        .and_then(Value::as_str)
-                        == Some("tool_use")
-                    && event
-                        .get("content_block")
-                        .and_then(|block| block.get("name"))
-                        .and_then(Value::as_str)
-                        .is_some_and(|name| name == "WebSearch")
+                    && let Some(block) = event.get("content_block")
                 {
-                    web_searches += 1;
+                    record_search(block, &mut searches);
                 }
                 if event.get("type").and_then(Value::as_str) == Some("content_block_delta")
                     && let Some(delta) = event.get("delta")
@@ -170,11 +163,7 @@ where
                 {
                     let mut text = String::new();
                     for part in content {
-                        if part.get("type").and_then(Value::as_str) == Some("tool_use")
-                            && part.get("name").and_then(Value::as_str) == Some("WebSearch")
-                        {
-                            web_searches += 1;
-                        }
+                        record_search(part, &mut searches);
                         if let Some(piece) = part.get("text").and_then(Value::as_str) {
                             text.push_str(piece);
                         }
@@ -205,7 +194,10 @@ where
         }
     }
 
-    let status = child.wait().map_err(|error| error.to_string())?;
+    let status = process.wait().map_err(|error| error.to_string())?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Stopped.".to_string());
+    }
     let stderr = stderr
         .and_then(|handle| handle.join().ok())
         .unwrap_or_default();
@@ -235,8 +227,19 @@ where
     Ok(ChatResponse {
         text,
         sources,
-        web_searches,
+        web_searches: searches.len() as u32,
     })
+}
+
+/// Note a web search by its tool-call id. The CLI reports each call twice: when it starts
+/// streaming and again in the complete message.
+fn record_search(block: &Value, searches: &mut HashSet<String>) {
+    if block.get("type").and_then(Value::as_str) == Some("tool_use")
+        && block.get("name").and_then(Value::as_str) == Some("WebSearch")
+        && let Some(id) = block.get("id").and_then(Value::as_str)
+    {
+        searches.insert(id.to_string());
+    }
 }
 
 fn transcript(messages: &[ChatMessage]) -> String {
@@ -301,6 +304,22 @@ fn logged_in() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn each_web_search_is_counted_once() {
+        let started = json!({ "type": "tool_use", "id": "toolu_1", "name": "WebSearch" });
+        let complete = json!({
+            "type": "tool_use", "id": "toolu_1", "name": "WebSearch", "input": { "query": "ahri" }
+        });
+        let second = json!({ "type": "tool_use", "id": "toolu_2", "name": "WebSearch" });
+        let other = json!({ "type": "tool_use", "id": "toolu_3", "name": "WebFetch" });
+        let mut searches = HashSet::new();
+        for block in [&started, &complete, &second, &other] {
+            record_search(block, &mut searches);
+        }
+        assert_eq!(searches.len(), 2);
+    }
 
     #[test]
     fn transcript_skips_system_messages() {

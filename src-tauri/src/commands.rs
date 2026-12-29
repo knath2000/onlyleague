@@ -3,6 +3,9 @@ use crate::state::{self, AppState};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 
+// `command(async)` runs a command off the main thread. Use it for anything that starts a process
+// or touches the Keychain, which would otherwise freeze the window.
+
 #[tauri::command]
 pub fn get_settings(state: State<'_, AppState>) -> Settings {
     state.settings.lock().expect("settings lock").clone()
@@ -44,16 +47,15 @@ pub fn get_app_info(app: AppHandle) -> AppInfo {
 
 #[tauri::command]
 pub fn refresh_baseline(app: AppHandle) {
-    state::clear_baseline(&app);
-    crate::baseline_service::maybe_fetch(&app);
+    crate::baseline_service::refresh(&app);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn openrouter_status(app: AppHandle) -> crate::ai::OpenRouterStatus {
     crate::ai::orchestrate::status(&app)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn connect_openrouter(app: AppHandle) -> Result<crate::ai::OpenRouterStatus, String> {
     let key = crate::keychain::import_from_opencode()?;
     crate::keychain::save(&key)?;
@@ -64,7 +66,7 @@ pub fn connect_openrouter(app: AppHandle) -> Result<crate::ai::OpenRouterStatus,
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_openrouter_key(
     app: AppHandle,
     key: String,
@@ -81,12 +83,12 @@ pub fn set_openrouter_key(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn request_build(app: AppHandle, style: String, note: String) -> Result<(), String> {
     crate::ai::orchestrate::start(&app, style, note)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ask_follow_up(app: AppHandle, question: String) -> Result<(), String> {
     crate::ai::orchestrate::start_follow_up(&app, question)
 }
@@ -101,7 +103,7 @@ pub fn cancel_ai(app: AppHandle) {
     state::cancel_ai(&app);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn codex_status(
     state: State<'_, AppState>,
     transport: Option<String>,
@@ -117,17 +119,17 @@ pub fn codex_status(
     crate::ai::orchestrate::codex_status(&transport)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn claude_status() -> crate::ai::ProviderStatus {
     crate::ai::orchestrate::claude_status()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn search_status(app: AppHandle) -> crate::ai::SearchStatus {
     crate::ai::orchestrate::search_status(&app)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_search_key(app: AppHandle, key: String) -> Result<crate::ai::SearchStatus, String> {
     let key = key.trim().to_string();
     if key.is_empty() {

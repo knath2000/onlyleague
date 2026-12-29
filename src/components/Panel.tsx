@@ -253,6 +253,9 @@ export default function Panel({
   const hasRoster = roster.allies.length > 0 || roster.enemies.length > 0;
   const streaming = build?.status === "streaming";
   const hasInitial = Boolean(build?.text);
+  // An unfinished first build streams into `streamingText` and stays there if it stops.
+  const initialText =
+    build?.text || (build?.pendingQuestion ? "" : (build?.streamingText ?? ""));
   const canAsk = Boolean(championName) && !streaming;
   const showAiHint =
     !localError && (!build || (build.status === "idle" && !build.text));
@@ -290,7 +293,7 @@ export default function Panel({
     if (hasInitial) {
       run(askFollowUp(lastQuestion || note.trim() || DEFAULT_FOLLOW_UP));
     } else {
-      run(requestBuild(build?.style || "Custom", ""));
+      run(requestBuild(build?.style || "Custom", build?.note ?? ""));
     }
   };
 
@@ -504,11 +507,11 @@ export default function Panel({
 
           {streaming && !build?.pendingQuestion ? (
             <div className="ai-status">
-              {build?.text ? "Writing…" : "Thinking…"}
+              {initialText ? "Writing…" : "Thinking…"}
             </div>
           ) : null}
-          {build?.text ? (
-            <pre className="ai-text">{displayText(build.text)}</pre>
+          {initialText ? (
+            <pre className="ai-text">{displayText(initialText)}</pre>
           ) : null}
           {build ? (
             <SourceList

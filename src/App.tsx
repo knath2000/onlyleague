@@ -32,6 +32,7 @@ function emptyBuild(provider = "openrouter"): AiState {
     status: "idle",
     provider,
     style: "",
+    note: "",
     text: "",
     sources: [],
     webSearches: 0,
@@ -72,11 +73,12 @@ function App() {
           setBuild(next.ai);
         }
       }),
-      onBuildStarted(({ style, provider }) =>
+      onBuildStarted(({ style, note, provider }) =>
         setBuild({
           ...emptyBuild(provider),
           status: "streaming",
           style,
+          note,
         }),
       ),
       onBuildStream(({ channel, token }) => {
@@ -88,7 +90,7 @@ function App() {
           return {
             ...base,
             status: "streaming",
-            text: base.text + token,
+            streamingText: base.streamingText + token,
           };
         });
       }),
@@ -110,7 +112,6 @@ function App() {
           error: message,
           turns: [],
           pendingQuestion: null,
-          streamingText: "",
         })),
       ),
       onChatStarted(({ question, provider }) => {

@@ -21,6 +21,7 @@ async fn run(app: AppHandle) {
     let mut current: Option<(Credentials, LcuClient)> = None;
     let mut websocket: Option<tauri::async_runtime::JoinHandle<()>> = None;
     let live = LiveClient::new().ok();
+    let mut was_mock = false;
 
     loop {
         let mock_mode = app
@@ -35,9 +36,14 @@ async fn run(app: AppHandle) {
                 handle.abort();
             }
             current = None;
+            was_mock = true;
             crate::mock::apply(&app);
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
+        }
+        if was_mock {
+            was_mock = false;
+            state::reset_lcu(&app);
         }
 
         let Some(credentials) = credentials::resolve() else {
@@ -46,7 +52,7 @@ async fn run(app: AppHandle) {
             }
             current = None;
             state::set_connection(&app, ConnectionStatus::WaitingForClient);
-            state::clear_session(&app);
+            state::lose_client(&app);
             tokio::time::sleep(Duration::from_secs(3)).await;
             continue;
         };
@@ -110,7 +116,7 @@ async fn run(app: AppHandle) {
             current = None;
             state::set_connection(&app, ConnectionStatus::Disconnected);
             state::clear_in_game(&app);
-            state::clear_session(&app);
+            state::lose_client(&app);
             tokio::time::sleep(Duration::from_secs(3)).await;
             continue;
         }
@@ -135,11 +141,18 @@ async fn poll(app: &AppHandle, client: &LcuClient, live: Option<&LiveClient>) ->
         {
             state::apply_in_game(app, &value);
         }
-    } else {
+    } else if !state::is_game_phase(&phase) {
+        // The queue can change between games without the client restarting. Read it before
+        // the baseline fetch picks a game mode.
+        if phase == "ChampSelect"
+            && let Ok(Some(queue_id)) = client.queue_id().await
+        {
+            state::set_queue_id(app, Some(queue_id));
+        }
         state::clear_in_game(app);
         match client.session().await {
             Ok(Some(value)) => state::apply_session(app, &value),
-            Ok(None) => state::clear_session(app),
+            Ok(None) => state::end_session(app),
             Err(_) => {}
         }
     }

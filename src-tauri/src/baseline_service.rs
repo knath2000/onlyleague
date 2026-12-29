@@ -14,11 +14,31 @@ struct BaselineRequest {
     game_mode: String,
     key: String,
     position_source: String,
+    /// Skip fresh caches because the player asked for new data.
+    force: bool,
+}
+
+/// Identifies what a baseline was fetched for. A role swap after lock-in changes it.
+fn context_key(champion: &str, role: Option<&str>, game_mode: &str) -> String {
+    format!("{champion}:{}:{game_mode}", role.unwrap_or("?"))
+}
+
+fn is_fresh(fetched_at: u64, force: bool) -> bool {
+    !force && cache::now_secs().saturating_sub(fetched_at) < cache::CACHE_TTL_SECS
 }
 
 /// Called from the supervisor loop. Starts a fetch when a new champion/role/mode is in play
 /// and no fetch for that context is already running or complete.
 pub fn maybe_fetch(app: &AppHandle) {
+    fetch_current(app, false);
+}
+
+/// Fetch the current baseline again, ignoring cached data unless the sources fail.
+pub fn refresh(app: &AppHandle) {
+    fetch_current(app, true);
+}
+
+fn fetch_current(app: &AppHandle, force: bool) {
     let (champion, role, game_mode) = {
         let state = app.state::<AppState>();
         let lcu = state.lcu.lock().expect("lcu lock");
@@ -59,8 +79,9 @@ pub fn maybe_fetch(app: &AppHandle) {
             return;
         };
 
-        let context = format!("{champion}:{game_mode}");
-        let busy = lcu.baseline_context.as_deref() == Some(context.as_str())
+        let context = context_key(&champion, role.as_deref(), &game_mode);
+        let busy = !force
+            && lcu.baseline_context.as_deref() == Some(context.as_str())
             && matches!(
                 lcu.baseline_status,
                 BaselineStatus::Loading | BaselineStatus::Ready | BaselineStatus::Error
@@ -72,7 +93,7 @@ pub fn maybe_fetch(app: &AppHandle) {
         (champion, role, game_mode)
     };
 
-    let context = format!("{champion}:{game_mode}");
+    let context = context_key(&champion, role.as_deref(), &game_mode);
 
     if let Some(role) = role {
         start_fetch(
@@ -82,6 +103,7 @@ pub fn maybe_fetch(app: &AppHandle) {
             "assigned".to_string(),
             game_mode,
             context,
+            force,
         );
         return;
     }
@@ -94,11 +116,12 @@ pub fn maybe_fetch(app: &AppHandle) {
             "aram".to_string(),
             game_mode,
             context,
+            force,
         );
         return;
     }
 
-    infer_and_fetch(app, champion, game_mode, context);
+    infer_and_fetch(app, champion, game_mode, context, force);
 }
 
 fn start_fetch(
@@ -108,6 +131,7 @@ fn start_fetch(
     position_source: String,
     game_mode: String,
     context: String,
+    force: bool,
 ) {
     let key = format!("{champion}:{role}:{game_mode}");
     state::set_baseline_loading(app, key.clone(), context);
@@ -119,12 +143,19 @@ fn start_fetch(
         game_mode,
         key,
         position_source,
+        force,
     };
     let app = app.clone();
     tauri::async_runtime::spawn(async move { run_fetch(app, request).await });
 }
 
-fn infer_and_fetch(app: &AppHandle, champion: String, game_mode: String, context: String) {
+fn infer_and_fetch(
+    app: &AppHandle,
+    champion: String,
+    game_mode: String,
+    context: String,
+    force: bool,
+) {
     let key = format!("{champion}:?:{game_mode}");
     state::set_baseline_loading(app, key.clone(), context.clone());
     eprintln!("[onlyleague] baseline role inference start: {champion} ({game_mode})");
@@ -133,6 +164,9 @@ fn infer_and_fetch(app: &AppHandle, champion: String, game_mode: String, context
     tauri::async_runtime::spawn(async move {
         match infer_role(&app, &champion, &game_mode).await {
             Ok(role) => {
+                if !state::is_current_baseline(&app, &key) {
+                    return;
+                }
                 eprintln!("[onlyleague] inferred role {role} for {champion}");
                 let key = format!("{champion}:{role}:{game_mode}");
                 state::set_baseline_loading(&app, key.clone(), context);
@@ -142,6 +176,7 @@ fn infer_and_fetch(app: &AppHandle, champion: String, game_mode: String, context
                     game_mode,
                     key,
                     position_source: "inferred".to_string(),
+                    force,
                 };
                 run_fetch(app, request).await;
             }
@@ -179,7 +214,16 @@ async fn infer_role_ugg(
         .champion_id(champion)
         .ok_or_else(|| format!("Unknown champion {champion} in Data Dragon"))?;
     let client = UggClient::new()?;
-    let raw = load_raw_ugg(app, &client, champion_id, game_mode, &patch, champion).await?;
+    let raw = load_raw_ugg(
+        app,
+        &client,
+        champion_id,
+        game_mode,
+        &patch,
+        champion,
+        false,
+    )
+    .await?;
     UggClient::infer_role(&raw, game_mode).ok_or_else(|| "u.gg returned no role data".to_string())
 }
 
@@ -208,7 +252,7 @@ async fn fetch(app: &AppHandle, request: &BaselineRequest) -> Result<MetaBaselin
     // 1. Fresh u.gg baseline for this exact role.
     let ugg_path = cache_path_ugg(app, &patch, request)?;
     if let Some(mut cached) = cache::read_typed::<MetaBaseline>(&ugg_path)
-        && cache::now_secs().saturating_sub(cached.fetched_at) < cache::CACHE_TTL_SECS
+        && is_fresh(cached.fetched_at, request.force)
     {
         cached.position_source = request.position_source.clone();
         eprintln!("[onlyleague] u.gg cache hit: {}", request.key);
@@ -247,7 +291,7 @@ async fn fetch(app: &AppHandle, request: &BaselineRequest) -> Result<MetaBaselin
     // 4. OP.GG fallback.
     let opgg_path = cache_path_opgg(app, &patch, request)?;
     if let Some(mut cached) = cache::read_typed::<MetaBaseline>(&opgg_path)
-        && cache::now_secs().saturating_sub(cached.fetched_at) < cache::CACHE_TTL_SECS
+        && is_fresh(cached.fetched_at, request.force)
     {
         cached.position_source = request.position_source.clone();
         eprintln!("[onlyleague] OP.GG cache hit: {}", request.key);
@@ -312,10 +356,11 @@ async fn load_raw_ugg(
     game_mode: &str,
     patch: &str,
     champion: &str,
+    force: bool,
 ) -> Result<Value, String> {
     let raw_path = cache_path_ugg_raw(app, patch, champion, game_mode)?;
     if let Some(cached) = cache::read_typed::<RawUggCache>(&raw_path)
-        && cache::now_secs().saturating_sub(cached.fetched_at) < cache::CACHE_TTL_SECS
+        && is_fresh(cached.fetched_at, force)
     {
         return Ok(cached.raw);
     }
@@ -349,6 +394,7 @@ async fn fetch_ugg(
         &request.game_mode,
         patch,
         &request.champion,
+        request.force,
     )
     .await?;
     let mut baseline = client.build_baseline(
@@ -406,4 +452,25 @@ fn cache_path_opgg(
         .join("opgg")
         .join(patch)
         .join(format!("{champion}-{role}-{}.json", request.game_mode)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_role_swap_needs_a_new_baseline() {
+        let mid = context_key("Ahri", Some("MID"), "ranked");
+        assert_ne!(mid, context_key("Ahri", Some("TOP"), "ranked"));
+        assert_ne!(mid, context_key("Ahri", None, "ranked"));
+        assert_eq!(mid, context_key("Ahri", Some("MID"), "ranked"));
+    }
+
+    #[test]
+    fn refresh_ignores_a_fresh_cache() {
+        let now = cache::now_secs();
+        assert!(is_fresh(now, false));
+        assert!(!is_fresh(now, true));
+        assert!(!is_fresh(now - cache::CACHE_TTL_SECS - 1, false));
+    }
 }

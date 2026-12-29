@@ -349,12 +349,13 @@ fn parse_objectives(
             .and_then(Value::as_str)
             .unwrap_or("");
         let team = team_of(killer).or_else(|| {
-            // Structures encode the team as T1/T2; Dragon/Baron/Herald use the killer.
+            // Minions and turrets are not players. Structures encode the team that lost them,
+            // so credit the other side.
             event
                 .get("TurretKilled")
                 .or_else(|| event.get("InhibKilled"))
                 .and_then(Value::as_str)
-                .and_then(structure_team)
+                .and_then(structure_destroyer)
                 .map(str::to_string)
         });
 
@@ -469,11 +470,12 @@ fn team_side(team: &str, my_team: &str) -> Side {
     }
 }
 
-fn structure_team(structure: &str) -> Option<&'static str> {
+/// The team that destroyed a structure such as `Turret_T1_L_03_A` (T1 is ORDER's own turret).
+fn structure_destroyer(structure: &str) -> Option<&'static str> {
     let prefix = structure.split('_').nth(1)?;
     match prefix {
-        "T1" => Some("ORDER"),
-        "T2" => Some("CHAOS"),
+        "T1" => Some("CHAOS"),
+        "T2" => Some("ORDER"),
         _ => None,
     }
 }
@@ -659,5 +661,30 @@ mod tests {
         assert_eq!(state.objectives.my_team.dragons, 1);
         assert_eq!(state.objectives.my_team.towers, 1);
         assert_eq!(state.objectives.first_tower, "ORDER");
+    }
+
+    #[test]
+    fn structures_killed_by_minions_count_for_the_attackers() {
+        let value: Value = serde_json::from_str(
+            r#"{
+              "activePlayer": { "summonerName": "Me" },
+              "allPlayers": [{ "summonerName": "Me", "championName": "Ahri", "team": "ORDER" }],
+              "events": { "Events": [
+                { "EventName": "TurretKilled", "EventTime": 100.0,
+                  "TurretKilled": "Turret_T1_C_05_A", "KillerName": "Minion_T200L1S01N0001" },
+                { "EventName": "InhibKilled", "EventTime": 200.0,
+                  "InhibKilled": "Barracks_T2_L1", "KillerName": "Minion_T100L1S01N0001" }
+              ] },
+              "gameData": { "gameMode": "CLASSIC", "gameTime": 220.0 }
+            }"#,
+        )
+        .unwrap();
+
+        let objectives = parse(&value, None).unwrap().objectives;
+        assert_eq!(objectives.enemy_team.towers, 1);
+        assert_eq!(objectives.my_team.towers, 0);
+        assert_eq!(objectives.first_tower, "CHAOS");
+        assert_eq!(objectives.my_team.inhibs, 1);
+        assert_eq!(objectives.enemy_team.inhibs, 0);
     }
 }

@@ -1,6 +1,7 @@
 use crate::lcu::credentials::Credentials;
 use crate::state;
 use futures_util::{SinkExt, StreamExt};
+use serde_json::Value;
 use std::time::Duration;
 use tauri::AppHandle;
 use tokio_tungstenite::{
@@ -70,30 +71,76 @@ async fn run_once(app: &AppHandle, credentials: &Credentials) -> Result<(), Stri
     Ok(())
 }
 
+#[derive(Debug, PartialEq)]
+enum LcuEvent {
+    Session(Value),
+    SessionEnded,
+    Phase(String),
+}
+
 fn handle_event(app: &AppHandle, raw: &str) {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return;
-    };
-    let Some(frame) = value.as_array() else {
-        return;
-    };
-    if frame.first().and_then(serde_json::Value::as_u64) != Some(8) {
-        return;
+    match parse_event(raw) {
+        Some(LcuEvent::Session(data)) => state::apply_session(app, &data),
+        Some(LcuEvent::SessionEnded) => state::end_session(app),
+        Some(LcuEvent::Phase(phase)) => state::apply_phase(app, &phase),
+        None => {}
     }
-    let Some(name) = frame.get(1).and_then(serde_json::Value::as_str) else {
-        return;
-    };
-    let data = frame.get(2).and_then(|event| event.get("data"));
+}
+
+fn parse_event(raw: &str) -> Option<LcuEvent> {
+    let value = serde_json::from_str::<Value>(raw).ok()?;
+    let frame = value.as_array()?;
+    if frame.first().and_then(Value::as_u64) != Some(8) {
+        return None;
+    }
+    let name = frame.get(1).and_then(Value::as_str)?;
+    let event = frame.get(2);
+    // A deleted resource is sent as `"eventType": "Delete"` with `"data": null`.
+    let deleted = event
+        .and_then(|event| event.get("eventType"))
+        .and_then(Value::as_str)
+        == Some("Delete");
+    let data = event
+        .and_then(|event| event.get("data"))
+        .filter(|data| !deleted && !data.is_null());
 
     if name.contains("champ-select_v1_session") {
-        if let Some(data) = data {
-            state::apply_session(app, data);
-        } else {
-            state::clear_session(app);
-        }
-    } else if name.contains("gameflow_v1_gameflow-phase")
-        && let Some(phase) = data.and_then(serde_json::Value::as_str)
-    {
-        state::apply_phase(app, phase);
+        Some(match data {
+            Some(data) => LcuEvent::Session(data.clone()),
+            None => LcuEvent::SessionEnded,
+        })
+    } else if name.contains("gameflow_v1_gameflow-phase") {
+        data.and_then(Value::as_str)
+            .map(|phase| LcuEvent::Phase(phase.to_string()))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deleted_session_is_not_mistaken_for_an_update() {
+        let raw = format!(
+            r#"[8, "{SESSION_EVENT}", {{"data": null, "eventType": "Delete", "uri": "/x"}}]"#
+        );
+        assert_eq!(parse_event(&raw), Some(LcuEvent::SessionEnded));
+    }
+
+    #[test]
+    fn session_and_phase_updates_are_recognized() {
+        let raw = format!(
+            r#"[8, "{SESSION_EVENT}", {{"data": {{"localPlayerCellId": 2}}, "eventType": "Update"}}]"#
+        );
+        assert!(matches!(parse_event(&raw), Some(LcuEvent::Session(_))));
+
+        let raw =
+            format!(r#"[8, "{PHASE_EVENT}", {{"data": "GameStart", "eventType": "Update"}}]"#);
+        assert_eq!(
+            parse_event(&raw),
+            Some(LcuEvent::Phase("GameStart".to_string()))
+        );
     }
 }

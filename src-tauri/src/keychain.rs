@@ -1,29 +1,44 @@
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const SERVICE: &str = "onlyleague";
 const OPENROUTER_ACCOUNT: &str = "openrouter";
 const SEARCH_ACCOUNT: &str = "search";
 
 fn save_account(account: &str, key: &str) -> Result<(), String> {
-    let status = Command::new("security")
-        .args([
-            "add-generic-password",
-            "-a",
-            account,
-            "-s",
-            SERVICE,
-            "-w",
-            key,
-            "-U",
-        ])
-        .status()
+    let command = save_command(account, key)?;
+    // Send the command over stdin: arguments are visible to other local processes.
+    let mut child = Command::new("security")
+        .arg("-i")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
         .map_err(|error| error.to_string())?;
-    if status.success() {
+    let written = child
+        .stdin
+        .take()
+        .is_some_and(|mut stdin| stdin.write_all(command.as_bytes()).is_ok());
+    let status = child.wait().map_err(|error| error.to_string())?;
+    // `security -i` exits with 0 even when its command failed, so read the key back.
+    if written && status.success() && load_account(account).as_deref() == Some(key) {
         Ok(())
     } else {
         Err("Could not save the key to the Keychain".to_string())
     }
+}
+
+fn save_command(account: &str, key: &str) -> Result<String, String> {
+    // Quotes, backslashes and newlines would change the command. No provider uses them in keys.
+    if !key
+        .chars()
+        .all(|c| c.is_ascii_graphic() && !matches!(c, '"' | '\'' | '\\'))
+    {
+        return Err("The key contains characters that are not valid in an API key".to_string());
+    }
+    Ok(format!(
+        "add-generic-password -a \"{account}\" -s \"{SERVICE}\" -w \"{key}\" -U\n"
+    ))
 }
 
 fn load_account(account: &str) -> Option<String> {
@@ -129,4 +144,20 @@ fn opencode_candidates() -> Vec<PathBuf> {
     candidates.push(PathBuf::from("/usr/local/bin/opencode"));
     candidates.push(PathBuf::from("opencode"));
     candidates
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_command_rejects_keys_that_could_change_the_command() {
+        assert_eq!(
+            save_command("openrouter", "sk-or-v1-abc_DEF.123").unwrap(),
+            "add-generic-password -a \"openrouter\" -s \"onlyleague\" -w \"sk-or-v1-abc_DEF.123\" -U\n"
+        );
+        for key in ["a\"b", "a b", "a\nb", "a\\b", "a'b", "é"] {
+            assert!(save_command("openrouter", key).is_err(), "{key:?}");
+        }
+    }
 }

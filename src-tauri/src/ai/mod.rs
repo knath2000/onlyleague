@@ -1,5 +1,6 @@
 pub mod claude_code;
 pub mod codex;
+pub mod lines;
 pub mod oauth;
 pub mod openrouter;
 pub mod orchestrate;
@@ -93,6 +94,8 @@ pub struct AiState {
     pub status: AiStatus,
     pub provider: String,
     pub style: String,
+    /// The question typed with the initial build request, so Retry can send it again.
+    pub note: String,
     /// The initial build answer.
     pub text: String,
     pub sources: Vec<AiSource>,
@@ -103,7 +106,7 @@ pub struct AiState {
     pub turns: Vec<AiTurn>,
     /// The follow-up currently being answered, if any.
     pub pending_question: Option<String>,
-    /// Partial text for the in-flight follow-up.
+    /// Partial text for the in-flight answer. Kept when an initial build stops or fails.
     pub streaming_text: String,
 }
 
@@ -113,6 +116,7 @@ impl Default for AiState {
             status: AiStatus::Idle,
             provider: crate::settings::DEFAULT_PROVIDER.to_string(),
             style: String::new(),
+            note: String::new(),
             text: String::new(),
             sources: Vec::new(),
             web_searches: 0,

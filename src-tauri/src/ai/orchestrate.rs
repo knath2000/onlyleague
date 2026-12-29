@@ -84,14 +84,6 @@ pub fn search_status(app: &AppHandle) -> crate::ai::SearchStatus {
 }
 
 pub fn start(app: &AppHandle, style: String, note: String) -> Result<(), String> {
-    {
-        let state = app.state::<AppState>();
-        let ai = state.ai.lock().expect("ai lock");
-        if ai.status == AiStatus::Streaming {
-            return Err("A request is already streaming.".to_string());
-        }
-    }
-
     let settings = app
         .state::<AppState>()
         .settings
@@ -102,26 +94,23 @@ pub fn start(app: &AppHandle, style: String, note: String) -> Result<(), String>
     ensure_provider_ready(app, &settings, &provider)?;
 
     let context = gather_context(app, &style, &note)?;
-    let request = build_request(app, &provider, &model, &context, &style, &note)?;
+    let request = build_request(app, &settings, &provider, &model, &context, &style, &note)?;
     eprintln!(
         "[onlyleague] AI request start: provider={provider} model={model} style={style} note={note}"
     );
 
-    let cancel = app.state::<AppState>().ai_cancel.clone();
-    cancel.store(false, Ordering::SeqCst);
-    {
-        let state = app.state::<AppState>();
-        let mut ai = state.ai.lock().expect("ai lock");
+    let cancel = app.state::<AppState>().begin_ai(|ai| {
         *ai = AiState {
-            status: AiStatus::Streaming,
             provider: provider.clone(),
             style: style.clone(),
+            note: note.clone(),
             ..AiState::default()
         };
-    }
+    })?;
+    let task_cancel = cancel.clone();
     let _ = app.emit(
         "build-started",
-        json!({ "style": style, "provider": provider }),
+        json!({ "style": style, "note": note, "provider": provider }),
     );
     state::emit(app);
 
@@ -135,6 +124,7 @@ pub fn start(app: &AppHandle, style: String, note: String) -> Result<(), String>
             eprintln!("[onlyleague] AI cache hit");
             finish_initial(
                 &app_for_task,
+                &cancel,
                 &provider_for_task,
                 &request,
                 cached.text,
@@ -178,22 +168,16 @@ pub fn start(app: &AppHandle, style: String, note: String) -> Result<(), String>
             web: research.native,
         };
 
-        let app_for_stream = app_for_task.clone();
         let result = run_provider(
             &app_for_task,
             &provider_for_task,
             &chat_request,
             cancel.clone(),
-            move |token| {
-                let _ = app_for_stream.emit(
-                    "build-stream",
-                    json!({ "channel": "content", "token": token }),
-                );
-            },
+            stream_to(&app_for_task, &cancel, "build-stream"),
         )
         .await;
 
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::SeqCst) {
             return;
         }
 
@@ -221,6 +205,7 @@ pub fn start(app: &AppHandle, style: String, note: String) -> Result<(), String>
                 }
                 finish_initial(
                     &app_for_task,
+                    &cancel,
                     &provider_for_task,
                     &request,
                     output.text,
@@ -230,14 +215,11 @@ pub fn start(app: &AppHandle, style: String, note: String) -> Result<(), String>
             }
             Err(error) => {
                 eprintln!("[onlyleague] AI build failed: {error}");
-                fail_initial(&app_for_task, &provider_for_task, &request, &error);
+                fail_initial(&app_for_task, &cancel, &provider_for_task, &request, &error);
             }
         }
     });
-    *app.state::<AppState>()
-        .ai_task
-        .lock()
-        .expect("ai task lock") = Some(handle);
+    app.state::<AppState>().attach_ai_task(&task_cancel, handle);
 
     Ok(())
 }
@@ -261,9 +243,6 @@ pub fn start_follow_up(app: &AppHandle, question: String) -> Result<(), String> 
     let (initial, turns, style) = {
         let state = app.state::<AppState>();
         let ai = state.ai.lock().expect("ai lock");
-        if ai.status == AiStatus::Streaming {
-            return Err("A request is already streaming.".to_string());
-        }
         if ai.text.trim().is_empty() {
             return Err("Ask for an initial build before following up.".to_string());
         }
@@ -274,17 +253,13 @@ pub fn start_follow_up(app: &AppHandle, question: String) -> Result<(), String> 
     let system = follow_up_system(&context.patch);
     let history_limit = settings.history_limit.max(1);
 
-    let cancel = app.state::<AppState>().ai_cancel.clone();
-    cancel.store(false, Ordering::SeqCst);
-    {
-        let state = app.state::<AppState>();
-        let mut ai = state.ai.lock().expect("ai lock");
-        ai.status = AiStatus::Streaming;
+    let cancel = app.state::<AppState>().begin_ai(|ai| {
         ai.provider = provider.clone();
         ai.pending_question = Some(question.clone());
         ai.streaming_text.clear();
         ai.error = None;
-    }
+    })?;
+    let task_cancel = cancel.clone();
     let _ = app.emit(
         "chat-started",
         json!({ "question": question, "provider": provider }),
@@ -334,30 +309,14 @@ pub fn start_follow_up(app: &AppHandle, question: String) -> Result<(), String> 
             web: research.native,
         };
 
-        let app_for_stream = app_for_task.clone();
         let result = run_provider(
             &app_for_task,
             &provider_for_task,
             &chat_request,
             cancel.clone(),
-            move |token| {
-                {
-                    let state = app_for_stream.state::<AppState>();
-                    if let Ok(mut ai) = state.ai.lock() {
-                        ai.streaming_text.push_str(token);
-                    }
-                }
-                let _ = app_for_stream.emit(
-                    "chat-stream",
-                    json!({ "channel": "content", "token": token }),
-                );
-            },
+            stream_to(&app_for_task, &cancel, "chat-stream"),
         )
         .await;
-
-        if cancel.load(Ordering::Relaxed) {
-            return;
-        }
 
         match result {
             Ok(output) => {
@@ -370,6 +329,7 @@ pub fn start_follow_up(app: &AppHandle, question: String) -> Result<(), String> 
                 );
                 finish_follow_up(
                     &app_for_task,
+                    &cancel,
                     &provider_for_task,
                     &question_for_task,
                     output.text,
@@ -381,6 +341,7 @@ pub fn start_follow_up(app: &AppHandle, question: String) -> Result<(), String> 
                 eprintln!("[onlyleague] AI follow-up failed: {error}");
                 fail_follow_up(
                     &app_for_task,
+                    &cancel,
                     &provider_for_task,
                     &question_for_task,
                     &error,
@@ -388,12 +349,25 @@ pub fn start_follow_up(app: &AppHandle, question: String) -> Result<(), String> 
             }
         }
     });
-    *app.state::<AppState>()
-        .ai_task
-        .lock()
-        .expect("ai task lock") = Some(handle);
+    app.state::<AppState>().attach_ai_task(&task_cancel, handle);
 
     Ok(())
+}
+
+/// Forward answer text to the panel until the request is stopped.
+fn stream_to(
+    app: &AppHandle,
+    cancel: &Arc<AtomicBool>,
+    event: &'static str,
+) -> impl FnMut(&str) + Send + 'static {
+    let app = app.clone();
+    let cancel = cancel.clone();
+    move |token| {
+        app.state::<AppState>().update_ai(&cancel, |ai| {
+            ai.streaming_text.push_str(token);
+            let _ = app.emit(event, json!({ "channel": "content", "token": token }));
+        });
+    }
 }
 
 fn ensure_provider_ready(
@@ -458,12 +432,38 @@ fn provider_and_model(settings: &Settings) -> (String, String) {
 
 fn build_request(
     app: &AppHandle,
+    settings: &Settings,
     provider: &str,
     model: &str,
     context: &Context,
     style: &str,
     note: &str,
 ) -> Result<BuildRequest, String> {
+    let cache_key = cache_key(context, provider, model, &settings.web_search, style, note);
+    let cache_path = cache::dir(app)
+        .ok()
+        .map(|directory| directory.join("ai").join(format!("{cache_key}.json")));
+    let cache_allowed = context.phase != "InProgress";
+
+    Ok(BuildRequest {
+        model: model.to_string(),
+        style: style.to_string(),
+        system: initial_system(&context.patch),
+        user: compose_user_prompt(&context.value, &context.patch_line, style, note),
+        cache_path,
+        cache_allowed,
+    })
+}
+
+/// Everything that can change the answer has to be part of the key.
+fn cache_key(
+    context: &Context,
+    provider: &str,
+    model: &str,
+    web_search: &str,
+    style: &str,
+    note: &str,
+) -> String {
     let mut enemy_list = context
         .value
         .get("enemies")
@@ -479,7 +479,7 @@ fn build_request(
     enemy_list.sort();
     let mut hasher = DefaultHasher::new();
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         context.patch,
         context.game_mode,
         context.champion,
@@ -489,23 +489,11 @@ fn build_request(
         enemy_list.join(","),
         context.phase,
         provider,
-        model
+        model,
+        web_search
     )
     .hash(&mut hasher);
-    let cache_key = format!("{:016x}", hasher.finish());
-    let cache_path = cache::dir(app)
-        .ok()
-        .map(|directory| directory.join("ai").join(format!("{cache_key}.json")));
-    let cache_allowed = context.phase != "InProgress";
-
-    Ok(BuildRequest {
-        model: model.to_string(),
-        style: style.to_string(),
-        system: initial_system(&context.patch),
-        user: compose_user_prompt(&context.value, &context.patch_line, style, note),
-        cache_path,
-        cache_allowed,
-    })
+    format!("{:016x}", hasher.finish())
 }
 
 fn gather_context(app: &AppHandle, style: &str, note: &str) -> Result<Context, String> {
@@ -700,8 +688,9 @@ fn initial_system(patch: &str) -> String {
          Analyze both team compositions, the player's champion, and their assigned role. \
          The current patch is unknown: use the web search tool to establish the current patch \
          before recommending items or runes, and state which patch you used. Do not rely on \
-         builds from older patches. Use the provided OP.GG meta baseline as the starting point \
-         and prefer its real item names; adjust only when the requested style, enemy threats, \
+         builds from older patches. Use the provided meta baseline (its `source` field names \
+         the site it came from) as the starting point and prefer its real item names; adjust \
+         only when the requested style, enemy threats, \
          or live game state justify it. For web verification, prefer u.gg and mobalytics.gg and \
          include both in your search query; use OP.GG, LoLalytics, MetaSRC, and Riot/wiki pages \
          only as fallback. Cite the sources you rely on as [domain](url). Reply \
@@ -716,8 +705,9 @@ fn initial_system(patch: &str) -> String {
              The game is on patch {patch}. Every recommendation must be valid on this patch; \
              treat builds, items, and runes from older patches as outdated. If a web source \
              references a different patch, do not copy it; verify against this patch. Include \
-             the patch number in web-search queries. Use the provided OP.GG meta baseline as \
-             the starting point and prefer its real item names; adjust only when the requested \
+             the patch number in web-search queries. Use the provided meta baseline (its \
+             `source` field names the site it came from) as the starting point and prefer its \
+             real item names; adjust only when the requested \
              style, enemy threats, or live game state justify it. For web verification, prefer \
              u.gg and mobalytics.gg and include both in your search query; use OP.GG, \
              LoLalytics, MetaSRC, and Riot/wiki pages only as fallback. Use the web search tool \
@@ -871,71 +861,72 @@ where
 
 fn finish_initial(
     app: &AppHandle,
+    cancel: &AtomicBool,
     provider: &str,
     request: &BuildRequest,
     text: String,
     sources: Vec<AiSource>,
     web_searches: u32,
 ) {
-    {
-        let state = app.state::<AppState>();
-        let mut ai = state.ai.lock().expect("ai lock");
+    let current = app.state::<AppState>().update_ai(cancel, |ai| {
         ai.status = AiStatus::Done;
         ai.provider = provider.to_string();
-        ai.style = request.style_label().to_string();
+        ai.style = request.style.clone();
         ai.text = text.clone();
         ai.sources = sources.clone();
         ai.web_searches = web_searches;
         ai.error = None;
         ai.pending_question = None;
         ai.streaming_text.clear();
+        let _ = app.emit(
+            "build-done",
+            json!({
+                "style": request.style,
+                "text": text,
+                "sources": sources,
+                "webSearches": web_searches,
+                "provider": provider
+            }),
+        );
+    });
+    if current {
+        state::emit(app);
     }
-    let _ = app.emit(
-        "build-done",
-        json!({
-            "style": request.style_label(),
-            "text": text,
-            "sources": sources,
-            "webSearches": web_searches,
-            "provider": provider
-        }),
-    );
-    state::emit(app);
 }
 
-fn fail_initial(app: &AppHandle, provider: &str, request: &BuildRequest, message: &str) {
-    {
-        let state = app.state::<AppState>();
-        let mut ai = state.ai.lock().expect("ai lock");
-        ai.status = AiStatus::Error;
-        ai.provider = provider.to_string();
-        ai.style = request.style_label().to_string();
-        ai.error = Some(message.to_string());
-        ai.pending_question = None;
-        ai.streaming_text.clear();
+fn fail_initial(
+    app: &AppHandle,
+    cancel: &AtomicBool,
+    provider: &str,
+    request: &BuildRequest,
+    message: &str,
+) {
+    let current = app.state::<AppState>().update_ai(cancel, |ai| {
+        state::fail_ai(ai, message);
+        let _ = app.emit(
+            "build-error",
+            json!({
+                "style": request.style,
+                "message": message,
+                "provider": provider
+            }),
+        );
+    });
+    if current {
+        state::emit(app);
     }
-    let _ = app.emit(
-        "build-error",
-        json!({
-            "style": request.style_label(),
-            "message": message,
-            "provider": provider
-        }),
-    );
-    state::emit(app);
 }
 
 fn finish_follow_up(
     app: &AppHandle,
+    cancel: &AtomicBool,
     provider: &str,
     question: &str,
     answer: String,
     sources: Vec<AiSource>,
     web_searches: u32,
 ) {
-    {
-        let state = app.state::<AppState>();
-        let mut ai = state.ai.lock().expect("ai lock");
+    let current = app.state::<AppState>().update_ai(cancel, |ai| {
         ai.turns.push(AiTurn {
             question: question.to_string(),
             answer: answer.clone(),
@@ -948,39 +939,43 @@ fn finish_follow_up(
         ai.error = None;
         ai.pending_question = None;
         ai.streaming_text.clear();
+        let _ = app.emit(
+            "chat-done",
+            json!({
+                "question": question,
+                "answer": answer,
+                "sources": sources,
+                "webSearches": web_searches,
+                "provider": provider
+            }),
+        );
+    });
+    if current {
+        state::emit(app);
     }
-    let _ = app.emit(
-        "chat-done",
-        json!({
-            "question": question,
-            "answer": answer,
-            "sources": sources,
-            "webSearches": web_searches,
-            "provider": provider
-        }),
-    );
-    state::emit(app);
 }
 
-fn fail_follow_up(app: &AppHandle, provider: &str, question: &str, message: &str) {
-    {
-        let state = app.state::<AppState>();
-        let mut ai = state.ai.lock().expect("ai lock");
-        ai.status = AiStatus::Error;
-        ai.provider = provider.to_string();
-        ai.error = Some(message.to_string());
-        ai.pending_question = None;
-        ai.streaming_text.clear();
+fn fail_follow_up(
+    app: &AppHandle,
+    cancel: &AtomicBool,
+    provider: &str,
+    question: &str,
+    message: &str,
+) {
+    let current = app.state::<AppState>().update_ai(cancel, |ai| {
+        state::fail_ai(ai, message);
+        let _ = app.emit(
+            "chat-error",
+            json!({
+                "message": message,
+                "question": question,
+                "provider": provider
+            }),
+        );
+    });
+    if current {
+        state::emit(app);
     }
-    let _ = app.emit(
-        "chat-error",
-        json!({
-            "message": message,
-            "question": question,
-            "provider": provider
-        }),
-    );
-    state::emit(app);
 }
 
 fn now_secs() -> f64 {
@@ -988,12 +983,6 @@ fn now_secs() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs_f64())
         .unwrap_or(0.0)
-}
-
-impl BuildRequest {
-    fn style_label(&self) -> &str {
-        &self.style
-    }
 }
 
 #[cfg(test)]
@@ -1071,6 +1060,32 @@ mod tests {
         assert_eq!(resolve_patch(Some("unknown"), Some("16.23")), "16.23");
         assert_eq!(resolve_patch(Some(""), Some("")), "unknown");
         assert_eq!(resolve_patch(None, None), "unknown");
+    }
+
+    #[test]
+    fn cache_key_changes_with_the_web_search_setting() {
+        let context = Context {
+            patch: "16.23.1".to_string(),
+            patch_line: patch_line().to_string(),
+            champion: "Ahri".to_string(),
+            role: "MID".to_string(),
+            game_mode: "ranked".to_string(),
+            phase: "ChampSelect".to_string(),
+            value: context(),
+            state: context(),
+        };
+        let key = |web: &str| cache_key(&context, "openrouter", "model", web, "AP", "");
+        assert_eq!(key("auto"), key("auto"));
+        assert_ne!(key("auto"), key("off"));
+    }
+
+    #[test]
+    fn prompt_does_not_name_the_wrong_baseline_source() {
+        for patch in ["unknown", "16.23.1"] {
+            let prompt = initial_system(patch);
+            assert!(!prompt.contains("OP.GG meta baseline"));
+            assert!(prompt.contains("`source` field"));
+        }
     }
 
     #[test]

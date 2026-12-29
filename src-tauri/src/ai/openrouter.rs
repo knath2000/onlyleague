@@ -1,3 +1,4 @@
+use crate::ai::lines::LineBuffer;
 use crate::ai::{AiSource, ChatMessage};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -87,7 +88,7 @@ where
         return Err(format!("OpenRouter HTTP {status}: {raw}"));
     }
 
-    let mut buffer = String::new();
+    let mut buffer = LineBuffer::default();
     let mut text = String::new();
     let mut sources: Vec<AiSource> = Vec::new();
     let mut web_searches = 0u32;
@@ -99,9 +100,7 @@ where
             saw_chunk = true;
             eprintln!("[onlyleague] openrouter: first chunk received");
         }
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(position) = buffer.find('\n') {
-            let line: String = buffer.drain(..=position).collect();
+        for line in buffer.push(&chunk) {
             process_line(
                 &line,
                 &mut text,
@@ -120,9 +119,9 @@ where
         web_searches
     );
 
-    if !buffer.trim().is_empty() {
+    if let Some(line) = buffer.finish() {
         process_line(
-            &buffer,
+            &line,
             &mut text,
             &mut sources,
             &mut web_searches,

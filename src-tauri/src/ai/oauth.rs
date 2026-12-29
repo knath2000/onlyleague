@@ -188,23 +188,9 @@ fn parse_query(query: &str) -> std::collections::HashMap<String, String> {
     params
 }
 
+/// Malformed escapes are kept as they are.
 fn percent_decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%'
-            && index + 2 < bytes.len()
-            && let Ok(byte) = u8::from_str_radix(&value[index + 1..index + 3], 16)
-        {
-            out.push(byte);
-            index += 3;
-            continue;
-        }
-        out.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8_lossy(&out).to_string()
+    String::from_utf8_lossy(&urlencoding::decode_binary(value.as_bytes())).into_owned()
 }
 
 #[cfg(test)]
@@ -216,5 +202,20 @@ mod tests {
         let params = parse_query("code=abc%2Fdef&state=xyz");
         assert_eq!(params.get("code").map(String::as_str), Some("abc/def"));
         assert_eq!(params.get("state").map(String::as_str), Some("xyz"));
+    }
+
+    #[test]
+    fn malformed_callback_queries_do_not_panic() {
+        for query in [
+            "code=%é",
+            "code=%",
+            "code=%2",
+            "code=%zz",
+            "code=%€",
+            "=&&%",
+        ] {
+            parse_query(query);
+        }
+        assert_eq!(percent_decode("a%zzb"), "a%zzb");
     }
 }

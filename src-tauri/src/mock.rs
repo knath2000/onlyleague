@@ -111,7 +111,7 @@ pub const MOCK_LIVE_GAME: &str = r#"{
   "events": { "Events": [
     { "EventID": 0, "EventName": "GameStart", "EventTime": 0.0 },
     { "EventID": 1, "EventName": "ChampionKill", "EventTime": 90.0, "KillerName": "OnlyLeague", "VictimName": "MidZed", "Assisters": [] },
-    { "EventID": 2, "EventName": "TurretKilled", "EventTime": 240.0, "TurretKilled": "Turret_T1_L_03_A", "KillerName": "OnlyLeague", "Assisters": [] },
+    { "EventID": 2, "EventName": "TurretKilled", "EventTime": 240.0, "TurretKilled": "Turret_T2_L_03_A", "KillerName": "OnlyLeague", "Assisters": [] },
     { "EventID": 3, "EventName": "FirstBrick", "EventTime": 240.0, "KillerName": "OnlyLeague" },
     { "EventID": 4, "EventName": "DragonKill", "EventTime": 300.0, "DragonType": "Fire", "Stolen": "False", "KillerName": "JungleVi", "Assisters": [] },
     { "EventID": 5, "EventName": "DragonKill", "EventTime": 420.0, "DragonType": "Earth", "Stolen": "False", "KillerName": "JungleLee", "Assisters": [] },

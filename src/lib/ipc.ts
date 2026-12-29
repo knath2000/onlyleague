@@ -168,6 +168,8 @@ export type AiState = {
   status: AiStatus;
   provider: string;
   style: string;
+  /** The question typed with the initial build request. */
+  note: string;
   text: string;
   sources: AiSource[];
   webSearches: number;
@@ -250,10 +252,10 @@ export const setSearchKey = (key: string) =>
   invoke<SearchStatus>("set_search_key", { key });
 
 export const onBuildStarted = (
-  cb: (payload: { style: string; provider: string }) => void,
+  cb: (payload: { style: string; note: string; provider: string }) => void,
 ): Promise<UnlistenFn> =>
   listen("build-started", (e) =>
-    cb(e.payload as { style: string; provider: string }),
+    cb(e.payload as { style: string; note: string; provider: string }),
   );
 
 export const onBuildStream = (
