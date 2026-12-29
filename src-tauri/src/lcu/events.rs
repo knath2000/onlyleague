@@ -1,4 +1,5 @@
 use crate::lcu::credentials::Credentials;
+use crate::lcu::game::GameEvent;
 use crate::state;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -80,9 +81,9 @@ enum LcuEvent {
 
 fn handle_event(app: &AppHandle, raw: &str) {
     match parse_event(raw) {
-        Some(LcuEvent::Session(data)) => state::apply_session(app, &data),
-        Some(LcuEvent::SessionEnded) => state::end_session(app),
-        Some(LcuEvent::Phase(phase)) => state::apply_phase(app, &phase),
+        Some(LcuEvent::Session(data)) => state::apply(app, GameEvent::Session(&data)),
+        Some(LcuEvent::SessionEnded) => state::apply(app, GameEvent::SessionEnded),
+        Some(LcuEvent::Phase(phase)) => state::apply(app, GameEvent::Phase(&phase)),
         None => {}
     }
 }

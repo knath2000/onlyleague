@@ -1,6 +1,7 @@
 use crate::baseline::{BaselineStatus, MetaBaseline};
 use crate::cache;
 use crate::ddragon::{Ddragon, PatchData};
+use crate::lcu::game::GameEvent;
 use crate::opgg::{OpggClient, champion_slug, game_mode_for_queue, role_to_opgg};
 use crate::state::{self, AppState};
 use crate::ugg::{RawUggCache, UggClient};
@@ -332,7 +333,7 @@ async fn resolve_patch(app: &AppHandle) -> Result<(String, Ddragon), String> {
         None => match ddragon.latest_version().await {
             Ok(version) => {
                 let _ = ddragon.ensure_patch(app, &version).await;
-                state::set_patch(app, &version);
+                state::apply(app, GameEvent::Patch(&version));
                 version
             }
             Err(_) => "unknown".to_string(),

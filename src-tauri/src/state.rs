@@ -1,79 +1,14 @@
 use crate::ai::{AiState, AiStatus};
 use crate::baseline::{BaselineStatus, MetaBaseline};
 use crate::lcu::champselect::ChampSelectState;
+use crate::lcu::game::{ConnectionStatus, GameEvent, LcuState};
 use crate::liveclient::InGameState;
 use crate::settings::Settings;
 use serde::Serialize;
-use serde_json::{Value, json};
-use std::collections::HashMap;
+use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub enum ConnectionStatus {
-    #[default]
-    WaitingForClient,
-    Connecting,
-    Connected,
-    Disconnected,
-}
-
-#[derive(Default)]
-pub struct LcuState {
-    pub connection: ConnectionStatus,
-    pub phase: String,
-    pub champ_select: Option<ChampSelectState>,
-    pub champions: HashMap<i64, String>,
-    pub in_game: Option<InGameState>,
-    pub patch: Option<String>,
-    pub queue_id: Option<i64>,
-    pub baseline: Option<MetaBaseline>,
-    pub baseline_status: BaselineStatus,
-    pub baseline_error: Option<String>,
-    pub baseline_key: Option<String>,
-    pub baseline_context: Option<String>,
-}
-
-impl LcuState {
-    /// Forget the draft and everything derived from it. Returns whether anything changed.
-    fn clear_draft(&mut self) -> bool {
-        let had_draft = self.champ_select.take().is_some();
-        let had_baseline = self.baseline.take().is_some()
-            || self.baseline_status != BaselineStatus::Idle
-            || self.baseline_key.is_some();
-        self.baseline_status = BaselineStatus::Idle;
-        self.baseline_error = None;
-        self.baseline_key = None;
-        self.baseline_context = None;
-        self.in_game = None;
-        had_draft || had_baseline
-    }
-
-    /// The champ-select session is gone. That happens both when a game launches and when
-    /// someone dodges, and the event arrives before the phase changes, so the draft is kept
-    /// during `ChampSelect` too. A dodge moves to `Lobby`/`Matchmaking`, which clears it.
-    fn end_session(&mut self) -> bool {
-        if self.phase == "ChampSelect" || is_game_phase(&self.phase) {
-            return false;
-        }
-        self.clear_draft()
-    }
-
-    /// The League client is gone. It may close itself during a game, so keep the draft then.
-    fn lose_client(&mut self) -> bool {
-        if is_game_phase(&self.phase) {
-            return false;
-        }
-        self.clear_draft()
-    }
-}
-
-/// Phases from the end of champ select until the game is over (ADR-012).
-pub fn is_game_phase(phase: &str) -> bool {
-    matches!(phase, "GameStart" | "InProgress" | "Reconnect")
-}
 
 #[derive(Default)]
 pub struct AppState {
@@ -180,183 +115,20 @@ pub fn emit(app: &AppHandle) {
     let _ = app.emit("state-changed", snapshot);
 }
 
-pub fn set_connection(app: &AppHandle, connection: ConnectionStatus) {
-    let state = app.state::<AppState>();
-    {
-        let mut lcu = state.lcu.lock().expect("lcu lock");
-        if lcu.connection == connection {
-            return;
-        }
-        lcu.connection = connection;
-    }
-    emit(app);
-}
-
-pub fn apply_phase(app: &AppHandle, phase: &str) {
-    let state = app.state::<AppState>();
-    {
-        let mut lcu = state.lcu.lock().expect("lcu lock");
-        if lcu.phase == phase {
-            return;
-        }
-        lcu.phase = phase.to_string();
-    }
-    emit(app);
-}
-
-pub fn set_patch(app: &AppHandle, patch: &str) {
-    let state = app.state::<AppState>();
-    {
-        let mut lcu = state.lcu.lock().expect("lcu lock");
-        if lcu.patch.as_deref() == Some(patch) {
-            return;
-        }
-        lcu.patch = Some(patch.to_string());
-    }
-    emit(app);
-}
-
-pub fn set_queue_id(app: &AppHandle, queue_id: Option<i64>) {
-    let state = app.state::<AppState>();
-    {
-        let mut lcu = state.lcu.lock().expect("lcu lock");
-        if lcu.queue_id == queue_id {
-            return;
-        }
-        lcu.queue_id = queue_id;
-    }
-    emit(app);
-}
-
-pub fn apply_session(app: &AppHandle, value: &Value) {
-    let state = app.state::<AppState>();
-    let mut reset_ai = false;
-    let changed = {
-        let mut lcu = state.lcu.lock().expect("lcu lock");
-        // Not a usable session: leave the draft alone and let the phase decide its fate.
-        let Some(next) = crate::lcu::champselect::parse(value, &lcu.champions) else {
-            return;
-        };
-        let previous_champion = lcu.champ_select.as_ref().map(|draft| draft.my_champion_id);
-        if previous_champion != Some(next.my_champion_id) {
-            reset_ai = true;
-        }
-        if lcu.champ_select.as_ref() == Some(&next) {
-            false
-        } else {
-            lcu.champ_select = Some(next);
-            true
-        }
-    };
-    if reset_ai {
-        reset_ai_silent(app);
-    }
-    if changed {
-        emit(app);
-    }
-}
-
-/// The client reports no champ-select session; clear the draft unless a game is launching.
-pub fn end_session(app: &AppHandle) {
-    let changed = app
+/// Apply a game event, then reset the conversation and refresh the panel if the rules say so.
+pub fn apply(app: &AppHandle, event: GameEvent) {
+    let change = app
         .state::<AppState>()
         .lcu
         .lock()
         .expect("lcu lock")
-        .end_session();
-    if changed {
-        reset_ai_silent(app);
-        emit(app);
-    }
-}
-
-/// The League client went away; clear the draft unless a game is running.
-pub fn lose_client(app: &AppHandle) {
-    let changed = app
-        .state::<AppState>()
-        .lcu
-        .lock()
-        .expect("lcu lock")
-        .lose_client();
-    if changed {
-        reset_ai_silent(app);
-        emit(app);
-    }
-}
-
-/// Drop all client and game data, for example when mock mode is switched off.
-pub fn reset_lcu(app: &AppHandle) {
-    *app.state::<AppState>().lcu.lock().expect("lcu lock") = LcuState::default();
-    reset_ai_silent(app);
-    emit(app);
-}
-
-pub fn apply_in_game(app: &AppHandle, value: &Value) {
-    let state = app.state::<AppState>();
-    let (changed, starting) = {
-        let mut lcu = state.lcu.lock().expect("lcu lock");
-        let next = crate::liveclient::parse(value, lcu.champ_select.as_ref());
-        let starting = match (lcu.in_game.as_ref(), next.as_ref()) {
-            (_, None) => false,
-            (None, Some(_)) => true,
-            (Some(previous), Some(next)) => next.game_time + 5.0 < previous.game_time,
-        };
-        if lcu.in_game == next {
-            (false, false)
-        } else {
-            lcu.in_game = next;
-            (true, starting)
-        }
-    };
-    if starting {
+        .apply(event);
+    if change.reset_ai {
         reset_ai_silent(app);
     }
-    if changed {
+    if change.changed {
         emit(app);
     }
-}
-
-pub fn clear_in_game(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    let changed = {
-        let mut lcu = state.lcu.lock().expect("lcu lock");
-        lcu.in_game.take().is_some()
-    };
-    if changed {
-        reset_ai_silent(app);
-        emit(app);
-    }
-}
-
-pub fn set_champions(app: &AppHandle, summary: &[Value]) {
-    let mut champions = HashMap::new();
-    for entry in summary {
-        if let (Some(id), Some(name)) = (
-            entry.get("id").and_then(Value::as_i64),
-            entry.get("name").and_then(Value::as_str),
-        ) && id >= 0
-        {
-            champions.insert(id, name.to_string());
-        }
-    }
-
-    let state = app.state::<AppState>();
-    let mut lcu = state.lcu.lock().expect("lcu lock");
-    lcu.champions = champions;
-
-    let resolved = lcu.champions.clone();
-    if let Some(champ_select) = lcu.champ_select.as_mut() {
-        champ_select.my_champion = resolved.get(&champ_select.my_champion_id).cloned();
-        for member in champ_select
-            .allies
-            .iter_mut()
-            .chain(champ_select.enemies.iter_mut())
-        {
-            member.champion = resolved.get(&member.champion_id).cloned();
-        }
-    }
-    drop(lcu);
-    emit(app);
 }
 
 pub fn set_baseline_loading(app: &AppHandle, key: String, context: String) {
@@ -504,42 +276,6 @@ pub fn fail_ai(ai: &mut AiState, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn drafted(phase: &str) -> LcuState {
-        LcuState {
-            phase: phase.to_string(),
-            champ_select: Some(ChampSelectState::default()),
-            baseline_key: Some("Ahri:MID:ranked".to_string()),
-            baseline_status: BaselineStatus::Ready,
-            ..LcuState::default()
-        }
-    }
-
-    #[test]
-    fn draft_survives_from_champ_select_into_the_game() {
-        for phase in ["ChampSelect", "GameStart", "InProgress", "Reconnect"] {
-            let mut lcu = drafted(phase);
-            assert!(!lcu.end_session(), "{phase}");
-            assert!(lcu.champ_select.is_some(), "{phase}");
-            assert_eq!(lcu.baseline_status, BaselineStatus::Ready, "{phase}");
-        }
-    }
-
-    #[test]
-    fn draft_is_cleared_after_a_dodge_or_a_finished_game() {
-        for phase in ["None", "Lobby", "Matchmaking", "ReadyCheck", "EndOfGame"] {
-            let mut lcu = drafted(phase);
-            assert!(lcu.end_session(), "{phase}");
-            assert!(lcu.champ_select.is_none(), "{phase}");
-            assert!(lcu.baseline_key.is_none(), "{phase}");
-        }
-    }
-
-    #[test]
-    fn losing_the_client_only_keeps_the_draft_during_a_game() {
-        assert!(drafted("ChampSelect").lose_client());
-        assert!(!drafted("InProgress").lose_client());
-    }
 
     #[test]
     fn only_one_ai_request_can_start() {

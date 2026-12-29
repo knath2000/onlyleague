@@ -1,7 +1,8 @@
 use crate::baseline::{BaselineStats, BaselineStatus, ItemPick, MetaBaseline, RunePage};
 use crate::lcu::champselect;
+use crate::lcu::game::ConnectionStatus;
 use crate::liveclient;
-use crate::state::{self, AppState, ConnectionStatus};
+use crate::state::{self, AppState};
 use serde_json::Value;
 use std::collections::HashMap;
 use tauri::{AppHandle, Manager};
