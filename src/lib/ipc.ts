@@ -268,8 +268,6 @@ export const onAnswerToken = (
 
 export const hidePanel = () => invoke<void>("hide_panel");
 
-export const togglePanel = () => invoke<void>("toggle_panel");
-
 export const onOpenSettings = (cb: () => void): Promise<UnlistenFn> =>
   listen("open-settings", () => cb());
 
@@ -277,8 +275,3 @@ export const onStateChanged = (
   cb: (snapshot: Snapshot) => void,
 ): Promise<UnlistenFn> =>
   listen<Snapshot>("state-changed", (event) => cb(event.payload));
-
-export const onBaselineReady = (
-  cb: (baseline: MetaBaseline) => void,
-): Promise<UnlistenFn> =>
-  listen<MetaBaseline>("baseline-ready", (event) => cb(event.payload));

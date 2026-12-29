@@ -113,7 +113,9 @@ tray. Use `pnpm app:dev` (or `pnpm tauri dev` if `cargo` is already on your `PAT
 Other useful commands:
 
 ```bash
+pnpm check       # type check, all offline tests, formatting and Clippy
 pnpm typecheck   # TypeScript
+pnpm test        # interface tests
 pnpm build       # vite production build
 pnpm app:build   # macOS .app / .dmg bundle
 ```

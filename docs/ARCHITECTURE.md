@@ -12,7 +12,7 @@ flowchart LR
     OG["OP.GG MCP"] --> K
     K --> GC[GameContext]
     CS --> GC
-    GC --> AI[AI orchestrator]
+    GC --> AI[AI conversation]
     OR["OpenRouter<br/>LLM + web search"] <--> AI
     CX["Codex OAuth<br/>CLI or direct"] <--> AI
     CC["Claude Code CLI<br/>OAuth"] <--> AI
@@ -26,7 +26,7 @@ Resolved layer order at runtime:
 
 1. **Client bridge** — discovers and talks to the League client.
 2. **Knowledge** — Data Dragon and OP.GG meta data, patch-scoped.
-3. **AI orchestrator** — assembles context/history, runs shared web research, dispatches to
+3. **AI conversation** — assembles context/history, runs shared web research, dispatches to
    OpenRouter/Codex/Claude Code, and streams a tailored plan with per-turn sources.
 4. **UI** — tray + floating panel + settings.
 5. **Cache/config** — JSON cache on disk, secrets in Keychain.
@@ -41,37 +41,54 @@ onlyleague/
 │  ├─ tauri.conf.json
 │  ├─ capabilities/default.json
 │  └─ src/
-│     ├─ main.rs                   # tray, windows, plugins
-│     ├─ state.rs                  # AppState + frontend events
+│     ├─ main.rs, lib.rs           # start-up, plugins, command list
+│     ├─ tray.rs, panel.rs, shortcut.rs
+│     ├─ state.rs                  # shared state; applies game events, updates the panel
 │     ├─ commands.rs               # Tauri commands
+│     ├─ settings.rs               # settings.json
+│     ├─ lanes.rs                  # role + game-mode names for every data source
 │     ├─ lcu/
 │     │  ├─ credentials.rs         # lockfile + ps fallback, restart handling
 │     │  ├─ client.rs              # reqwest Basic-auth client
+│     │  ├─ supervisor.rs          # connection loop and polling
 │     │  ├─ events.rs              # WSS subscriptions
-│     │  └─ champselect.rs         # session -> domain state
+│     │  ├─ champselect.rs         # session -> domain state
+│     │  └─ game.rs                # the rules from draft to end of game
+│     ├─ liveclient.rs             # Live Client Data (:2999) -> in-game state
 │     ├─ ddragon.rs                # static data + patch cache
-│     ├─ opgg.rs                   # MCP client
-│     ├─ liveclient.rs             # Live Client Data (:2999) + in-game state
+│     ├─ baseline.rs               # MetaBaseline + skill priority
+│     ├─ baseline_service.rs       # when and where to fetch a baseline
+│     ├─ ugg.rs, opgg.rs           # the two build sources
 │     ├─ ai/
-│     │  ├─ mod.rs                 # AiState, turns, sources, provider types
-│     │  ├─ openrouter.rs          # streaming client + web-search server tool
+│     │  ├─ mod.rs                 # AiState, turns, sources, request/response types
+│     │  ├─ conversation.rs        # the one owner: ask, follow up, stop, reset
+│     │  ├─ context.rs             # game state -> what the AI needs to know
+│     │  ├─ prompt.rs              # system rules, messages, cache key
+│     │  ├─ provider.rs            # Provider enum: model, readiness, stream
+│     │  ├─ openrouter.rs          # Chat Completions + web-search server tool
 │     │  ├─ codex.rs               # Codex CLI + direct ChatGPT/Codex Responses
+│     │  ├─ codex_auth.rs          # ~/.codex/auth.json and token refresh
 │     │  ├─ claude_code.rs         # official Claude Code CLI
+│     │  ├─ subprocess.rs          # find, run and stop a provider CLI
+│     │  ├─ lines.rs               # shared event-stream reader
 │     │  ├─ research.rs            # shared web research + citation parsing
-│     │  ├─ oauth.rs               # OpenRouter PKCE loopback flow
-│     │  └─ orchestrate.rs         # context, conversation, prompts, dispatch
+│     │  └─ oauth.rs               # OpenRouter PKCE loopback flow
 │     ├─ cache.rs                  # disk cache
-│     ├─ keychain.rs               # macOS Keychain
+│     ├─ keychain.rs               # stored API keys (macOS Keychain)
 │     └─ mock.rs                   # offline fixtures
 ├─ src/                            # React + TS + Vite
-│  ├─ main.tsx, App.tsx
+│  ├─ main.tsx, App.tsx, App.test.tsx
 │  ├─ components/
-│  │  ├─ Panel.tsx
-│  │  ├─ BuildCard.tsx
-│  │  ├─ StyleButtons.tsx
-│  │  ├─ Sources.tsx
-│  │  └─ Settings.tsx
-│  └─ lib/ipc.ts
+│  │  ├─ Panel.tsx                 # layout; the parts below fill it
+│  │  ├─ PanelHeader.tsx, Roster.tsx, ObjectivesStrip.tsx
+│  │  ├─ Baseline.tsx, BuildCard.tsx
+│  │  ├─ Composer.tsx              # style buttons and question box
+│  │  ├─ Conversation.tsx          # answers, sources, Stop, Retry
+│  │  └─ SettingsView.tsx
+│  └─ lib/
+│     ├─ ipc.ts                    # commands, events, types
+│     ├─ conversation.ts           # follows the backend's conversation
+│     └─ text.ts                   # display helpers
 ├─ package.json / vite.config.ts / tsconfig.json
 └─ README.md
 ```
@@ -235,10 +252,15 @@ contacting the client, so the UI can be developed and tested without LoL running
 ### 4.4 In-game continuity
 
 The champ-select session 404s as the game loads, so the bridge must not throw the draft away.
+All rules live in `lcu/game.rs` as one function: `LcuState::apply(event)` changes the state and
+returns whether the panel needs an update and whether the conversation has to be reset. The
+supervisor and the WebSocket listener only send events, so whole matches can be replayed in tests.
 
 - **Archive, don't clear:** when the session endpoint returns 404, keep the last
-  `ChampSelectState`; clear it only when the phase returns to `None`/`Lobby` or a new
-  `ChampSelect` begins.
+  `ChampSelectState` during `ChampSelect`, `GameStart`, `InProgress` and `Reconnect`. The event
+  arrives before the phase changes, so a dodge is recognised by the next phase (`Lobby`,
+  `Matchmaking`, …), which clears the draft.
+- **Client closed:** losing the client clears the draft too, except during a game.
 - **Live overlay:** while `phase == InProgress`, `liveclient.rs` polls `:2999` every second
   and parses `InGameState` (game clock, my champion/level/gold/items, allies, enemies,
   scores, respawn state).
@@ -281,6 +303,7 @@ the panel prefers `inGame` when present.
   layer receives the same data as structured context.
 - u.gg supplies win rate and game count only; pick rate and tier stay at 0 and are hidden in the
   card. OP.GG fallback still fills all stats.
+- Between equally levelled skills, the one maxed first is listed first, for both sources.
 - Cache 24h per `(patch, champion, role, game_mode)`, plus a hard patch boundary.
 
 ### 5.3 Region
@@ -291,8 +314,13 @@ personalization.
 
 ## 6. AI layer (OpenRouter, Codex, Claude Code)
 
-Every provider receives the same `ChatRequest` (system + transcript). `orchestrate` assembles
-the context, history, and optional web research, then dispatches:
+`ai/conversation.rs` is the only code that changes the conversation. `ask` and `follow_up` share
+one path: claim the single request slot, research, build the messages, stream, store the answer.
+Every request has its own stop flag, checked under the same lock as every change, so a stopped
+request can never write into a newer one.
+
+Every provider receives the same `ChatRequest` (system + transcript) through
+`Provider::stream`:
 
 - **OpenRouter** — Chat Completions, default provider. Server-side web search.
 - **Codex** — official `codex exec` when the CLI is installed (`auto`), otherwise the
@@ -395,7 +423,8 @@ first line includes it (e.g. `Current patch: 16.23.1 (baseline label: 16.23)`).
    (Exa engine, 5 results, 2 searches max, 8-domain allowlist ordered primary-first); Codex direct
    enables its native `web_search` tool; Claude Code allows `WebSearch`/`WebFetch`. The system
    prompt tells every provider to prefer u.gg/Mobalytics and include both in its query.
-6. Stream `content` deltas to the UI; surface reasoning separately for the Thinking indicator.
+6. Stream answer text to the UI. Reasoning is not shown; the panel says Thinking until text
+   arrives.
 7. Collect provider citations plus markdown links into per-turn sources, and show a per-turn
    `Web · N sources · M searches` badge.
 8. On timeout/error/empty output → keep the baseline and show the error with Retry.
@@ -440,7 +469,8 @@ Authorization: Bearer sk-or-...
 ### 6.6 Caching
 
 - AI results are cached only for pre-game (champ-select) initial builds:
-  `hash(patch, gameMode, champion, role, style, note, sortedEnemies, phase, provider, model)`.
+  `hash(patch, gameMode, champion, role, style, note, sortedEnemies, phase, provider, model,
+  webSearch)`.
 - Follow-up turns and in-game requests are always fresh so live gold/items/enemy items and the
   latest objectives are respected.
 - Baseline and Data Dragon caches are separate and always available.
@@ -490,9 +520,10 @@ Commands:
 
 | Command | Description |
 | --- | --- |
-| `get_state()` | Phase + archived draft + in-game state + baseline + AI conversation |
+| `get_state()` | Phase + archived draft + in-game state + baseline |
 | `request_build({style, note})` | Start a streaming initial build |
 | `ask_follow_up({question})` | Continue the conversation with fresh game state |
+| `get_conversation()` | The whole AI conversation |
 | `reset_conversation()` | Clear the thread |
 | `cancel_ai()` | Stop the in-flight request |
 | `get_settings()` / `save_settings(settings)` | Read/write non-secret settings |
@@ -508,16 +539,13 @@ Events to the frontend:
 
 | Event | Payload |
 | --- | --- |
-| `state-changed` | Phase + draft + in-game + baseline + AI state/turns |
-| `baseline-ready` | `MetaBaseline` |
-| `build-started` | `{ style, provider }` |
-| `build-stream` | `{ channel: "content" \| "reasoning", token }` |
-| `build-done` | `{ style, text, sources[], webSearches, provider }` |
-| `build-error` | `{ style, message, provider }` |
-| `chat-started` | `{ question, provider }` |
-| `chat-stream` | `{ channel: "content", token }` |
-| `chat-done` | `{ question, answer, sources[], webSearches, provider }` |
-| `chat-error` | `{ message, question, provider }` |
+| `state-changed` | Phase + draft + in-game + baseline |
+| `conversation-changed` | The whole conversation (`AiState`), after every change except new text |
+| `answer-token` | The next piece of answer text |
+| `open-settings` | – |
+
+`conversation-changed` and `answer-token` are sent while the conversation is locked, so they
+arrive in order and the panel never has to work out the conversation itself.
 
 ## 9. Storage
 
@@ -529,6 +557,8 @@ cache/
   ddragon/{patch}/champion.json
   ddragon/{patch}/item.json
   ddragon/{patch}/runesReforged.json
+  ugg/{patch}/{champion}-{role}-{game_mode}.json
+  ugg/raw/{patch}/{champion}-{game_mode}.json
   opgg/{patch}/{champion}-{role}-{game_mode}.json
   ai/{hash}.json
 ```
@@ -552,9 +582,9 @@ unchanged (`com.onlyleague.app`); installing a release does not require reconnec
 ## 11. Security
 
 - Read-only LCU usage; no write verbs are issued.
-- OpenRouter/search keys in Keychain only; redacted from logs and diagnostics. Keys are passed
-  to `security` as a command argument when storing them, so they are briefly visible in the
-  process list; they are never written to disk or logs.
+- OpenRouter/search keys in Keychain only; redacted from logs and diagnostics. Keys are saved
+  by sending the command to `security -i` over stdin, so they never appear in the process list,
+  and are read back to confirm that they were stored (ADR-019).
 - Codex direct transport treats `~/.codex/auth.json` as a password. Tokens are never logged or
   returned to the frontend; refresh writes the updated bundle back to the same file. The direct
   transport is opt-in/experimental.
@@ -566,6 +596,8 @@ unchanged (`com.onlyleague.app`); installing a release does not require reconnec
 
 ## 12. Build & release
 
+- `pnpm check` runs everything that has to pass before a commit: type check, interface tests,
+  formatting, Clippy, and the offline Rust tests.
 - `pnpm app:build` = `PATH="$HOME/.cargo/bin:$PATH" tauri build`; runs `pnpm build`
   (`tsc && vite build`), then the Rust release build and macOS bundling.
 - Outputs `OnlyLeague.app` and `OnlyLeague_0.1.0_aarch64.dmg` under

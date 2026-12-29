@@ -181,7 +181,7 @@ cache-key design and clear UI states.
 `settings.json` or logs.
 
 **Consequences:** Standard macOS security model. Keychain prompts may appear in some cases;
-must handle access failures gracefully.
+must handle access failures gracefully. How keys are written is covered by ADR-019.
 
 ---
 
@@ -299,3 +299,57 @@ from the user's plan allowance, not OpenRouter credits; the UI shows the active 
 Codex direct endpoint and CLI flags can change, so they are isolated behind adapters and
 status diagnostics. Claude Code direct token reuse remains prohibited; running the CLI is the
 allowed route.
+
+---
+
+## ADR-017 — One owner for the AI conversation; the panel only displays it
+
+**Status:** accepted · 2026-12-29
+
+**Context:** The conversation was changed from two backend files and rebuilt a second time in the
+panel from eight events. Stop, Retry and quick repeated requests broke where those copies
+disagreed.
+
+**Decision:** `ai/conversation.rs` owns the conversation and its running request, with four
+actions: ask, follow up, stop, reset. It sends the whole conversation after every change
+(`conversation-changed`) and answer text as it arrives (`answer-token`), both while holding the
+lock. The panel shows what it receives and keeps no copy of its own. Providers are an enum with one
+`stream` function; an unknown provider name in `settings.json` falls back to OpenRouter without
+affecting the other settings.
+
+**Consequences:** First builds and follow-ups cannot drift apart, and a stopped request cannot
+write into a newer one. The whole conversation is sent on each change, which is fine at its size
+(12 turns of short text).
+
+---
+
+## ADR-018 — Game rules as one function from event to change
+
+**Status:** accepted · 2026-12-29
+
+**Context:** The rules for keeping or clearing the draft were spread over the poller, the WebSocket
+listener and the shared state. They depend on the order in which the client sends things, which
+could only be tried in a real match.
+
+**Decision:** `lcu/game.rs` holds `LcuState::apply(event)`, which has no access to the app, network
+or clock. The poller and listener send events; `state.rs` acts on the returned change.
+
+**Consequences:** Draft → loading → game → end, dodges, reconnects and client restarts are replayed
+in offline tests. A real match is still needed to confirm that the client sends what the tests
+assume.
+
+---
+
+## ADR-019 — Write Keychain entries through `security -i`
+
+**Status:** accepted · 2026-12-29 · refines ADR-011
+
+**Context:** Passing a key to `security add-generic-password` as an argument makes it visible to
+other local processes while the command runs.
+
+**Decision:** Start `security -i` and send the command over stdin. Reject keys with quotes,
+backslashes, spaces or control characters, because they could change the command. `security -i`
+exits with 0 even when its command failed, so read the key back before reporting success.
+
+**Consequences:** Keys stay out of the process list, and a failed save is reported instead of
+looking like success.

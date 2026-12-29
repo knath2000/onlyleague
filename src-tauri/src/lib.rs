@@ -50,7 +50,6 @@ pub fn run() {
             commands::openrouter_oauth,
             commands::get_app_info,
             commands::hide_panel,
-            commands::toggle_panel,
         ])
         .setup(|app| {
             *app.state::<state::AppState>().settings.lock().unwrap() = settings::load(app.handle());

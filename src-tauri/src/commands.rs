@@ -134,8 +134,3 @@ pub fn hide_panel(app: AppHandle) {
         let _ = window.hide();
     }
 }
-
-#[tauri::command]
-pub fn toggle_panel(app: AppHandle) {
-    crate::panel::toggle(&app);
-}

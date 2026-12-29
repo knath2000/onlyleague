@@ -93,14 +93,13 @@ pub fn set_baseline(app: &AppHandle, key: &str, baseline: MetaBaseline) {
         if lcu.baseline_key.as_deref() != Some(key) {
             return;
         }
-        lcu.baseline = Some(baseline.clone());
-        lcu.baseline_status = BaselineStatus::Ready;
-        lcu.baseline_error = None;
         if lcu.patch.is_none() && !baseline.patch.is_empty() {
             lcu.patch = Some(baseline.patch.clone());
         }
+        lcu.baseline = Some(baseline);
+        lcu.baseline_status = BaselineStatus::Ready;
+        lcu.baseline_error = None;
     }
-    let _ = app.emit("baseline-ready", baseline);
     emit(app);
 }
 

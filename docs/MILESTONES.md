@@ -298,12 +298,13 @@ suggests a pivot when the enemy stacks a resistance; no performance impact on th
   parser + baseline normalization, live-game parse/merge, JSON extraction, cache hashing.
 - **Fixtures:** champ-select session, in-game `allgamedata`, and an OP.GG DSL sample; used
   by mock mode and parser tests.
-- **Opt-in live tests** (`cargo test -- --ignored`): six tests hit real services —
+- **Opt-in live tests** (`cargo test -- --ignored`) hit real services —
   `live_opgg_smoke` and `live_primary_position_smoke` (OP.GG MCP + DSL/normalization),
   `live_stream_smoke` (OpenRouter auth/SSE/reasoning), `live_web_search_smoke` (DeepSeek
   server-tool search), `live_gemini_web_search_smoke`, and `live_minimax_web_search_smoke`.
-- **Offline suite:** 21 tests pass with 6 live tests ignored; `cargo clippy -- -D warnings`,
-  `pnpm typecheck`, and `pnpm build` are clean.
+- **Offline suite** (`pnpm check`, 2026-12-29): 82 Rust tests pass with 9 live tests ignored, and 5
+  interface tests pass; type check, formatting and Clippy are clean. The Rust tests replay whole
+  matches (`lcu/game.rs`); the interface tests cover streaming, Stop and Retry (`App.test.tsx`).
 - **Manual integration:** run against a live client in Practice Tool / blind pick.
 - **Release smoke:** install `/Applications/OnlyLeague.app`, confirm the tray/⌘⇧L, Keychain
   status, and a real in-game request. See [RELEASE.md](RELEASE.md).
