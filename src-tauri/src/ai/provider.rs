@@ -1,10 +1,9 @@
 use crate::ai::{ChatRequest, ChatResponse, claude_code, codex, openrouter};
+use crate::keychain;
 use crate::settings::{DEFAULT_CODEX_MODEL, DEFAULT_MODEL, Settings};
-use crate::state;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use tauri::AppHandle;
 
 const OPENROUTER_MISSING: &str = "OpenRouter is not connected. Add a key in Settings.";
 
@@ -59,10 +58,11 @@ impl Provider {
     }
 
     /// Explain what is missing if a request cannot be sent yet.
-    pub fn ensure_ready(self, app: &AppHandle, settings: &Settings) -> Result<(), String> {
+    pub fn ensure_ready(self, settings: &Settings) -> Result<(), String> {
         let status = match self {
             Self::OpenRouter => {
-                return state::openrouter_key(app)
+                return keychain::OPENROUTER
+                    .get()
                     .map(|_| ())
                     .ok_or_else(|| OPENROUTER_MISSING.to_string());
             }
@@ -78,7 +78,6 @@ impl Provider {
 
     pub async fn stream<F>(
         self,
-        app: &AppHandle,
         settings: &Settings,
         request: &ChatRequest,
         cancel: Arc<AtomicBool>,
@@ -89,8 +88,9 @@ impl Provider {
     {
         match self {
             Self::OpenRouter => {
-                let key =
-                    state::openrouter_key(app).ok_or_else(|| OPENROUTER_MISSING.to_string())?;
+                let key = keychain::OPENROUTER
+                    .get()
+                    .ok_or_else(|| OPENROUTER_MISSING.to_string())?;
                 openrouter::stream(&key, request, cancel, on_content).await
             }
             Self::Codex => {

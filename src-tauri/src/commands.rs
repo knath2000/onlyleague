@@ -1,3 +1,5 @@
+use crate::ai::conversation;
+use crate::keychain::{self, KeyStatus};
 use crate::settings::{self, Settings};
 use crate::state::{self, AppState};
 use serde::Serialize;
@@ -51,56 +53,39 @@ pub fn refresh_baseline(app: AppHandle) {
 }
 
 #[tauri::command(async)]
-pub fn openrouter_status(app: AppHandle) -> crate::ai::OpenRouterStatus {
-    crate::ai::orchestrate::status(&app)
+pub fn openrouter_status() -> KeyStatus {
+    keychain::OPENROUTER.status()
 }
 
 #[tauri::command(async)]
-pub fn connect_openrouter(app: AppHandle) -> Result<crate::ai::OpenRouterStatus, String> {
-    let key = crate::keychain::import_from_opencode()?;
-    crate::keychain::save(&key)?;
-    state::cache_openrouter_key(&app, &key);
-    Ok(crate::ai::OpenRouterStatus {
-        connected: true,
-        hint: crate::ai::mask_key(&key),
-    })
+pub fn connect_openrouter() -> Result<KeyStatus, String> {
+    keychain::OPENROUTER.save(&keychain::import_from_opencode()?)
 }
 
 #[tauri::command(async)]
-pub fn set_openrouter_key(
-    app: AppHandle,
-    key: String,
-) -> Result<crate::ai::OpenRouterStatus, String> {
-    let key = key.trim().to_string();
-    if key.is_empty() {
-        return Err("OpenRouter key is empty".to_string());
-    }
-    crate::keychain::save(&key)?;
-    state::cache_openrouter_key(&app, &key);
-    Ok(crate::ai::OpenRouterStatus {
-        connected: true,
-        hint: crate::ai::mask_key(&key),
-    })
+pub fn set_openrouter_key(key: String) -> Result<KeyStatus, String> {
+    keychain::OPENROUTER.save(&key)
 }
 
 #[tauri::command(async)]
 pub fn request_build(app: AppHandle, style: String, note: String) -> Result<(), String> {
-    crate::ai::orchestrate::start(&app, style, note)
+    conversation::ask(&app, style, note)
 }
 
 #[tauri::command(async)]
 pub fn ask_follow_up(app: AppHandle, question: String) -> Result<(), String> {
-    crate::ai::orchestrate::start_follow_up(&app, question)
+    conversation::follow_up(&app, question)
 }
 
 #[tauri::command]
 pub fn reset_conversation(app: AppHandle) {
-    state::reset_conversation(&app);
+    conversation::reset(&app);
+    state::emit(&app);
 }
 
 #[tauri::command]
 pub fn cancel_ai(app: AppHandle) {
-    state::cancel_ai(&app);
+    conversation::stop(&app);
 }
 
 #[tauri::command(async)]
@@ -125,27 +110,18 @@ pub fn claude_status() -> crate::ai::ProviderStatus {
 }
 
 #[tauri::command(async)]
-pub fn search_status(app: AppHandle) -> crate::ai::SearchStatus {
-    crate::ai::orchestrate::search_status(&app)
+pub fn search_status() -> KeyStatus {
+    keychain::SEARCH.status()
 }
 
 #[tauri::command(async)]
-pub fn set_search_key(app: AppHandle, key: String) -> Result<crate::ai::SearchStatus, String> {
-    let key = key.trim().to_string();
-    if key.is_empty() {
-        return Err("Search key is empty".to_string());
-    }
-    crate::keychain::save_search(&key)?;
-    state::cache_search_key(&app, &key);
-    Ok(crate::ai::SearchStatus {
-        connected: true,
-        hint: crate::ai::mask_key(&key),
-    })
+pub fn set_search_key(key: String) -> Result<KeyStatus, String> {
+    keychain::SEARCH.save(&key)
 }
 
 #[tauri::command]
-pub async fn openrouter_oauth(app: AppHandle) -> Result<crate::ai::OpenRouterStatus, String> {
-    crate::ai::oauth::openrouter(app).await
+pub async fn openrouter_oauth() -> Result<KeyStatus, String> {
+    crate::ai::oauth::openrouter().await
 }
 
 #[tauri::command]

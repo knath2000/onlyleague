@@ -1,10 +1,10 @@
+use serde::Serialize;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
 const SERVICE: &str = "onlyleague";
-const OPENROUTER_ACCOUNT: &str = "openrouter";
-const SEARCH_ACCOUNT: &str = "search";
 
 fn save_account(account: &str, key: &str) -> Result<(), String> {
     let command = save_command(account, key)?;
@@ -53,22 +53,76 @@ fn load_account(account: &str) -> Option<String> {
     if key.is_empty() { None } else { Some(key) }
 }
 
-/// Store the OpenRouter key in the macOS login Keychain.
-pub fn save(key: &str) -> Result<(), String> {
-    save_account(OPENROUTER_ACCOUNT, key)
+/// The key for OpenRouter.
+pub static OPENROUTER: StoredKey = StoredKey::new("openrouter", "OpenRouter key");
+/// The key for direct web search (Exa, Parallel or Firecrawl).
+pub static SEARCH: StoredKey = StoredKey::new("search", "Search key");
+
+/// An API key in the macOS login Keychain, kept in memory after it was first needed.
+pub struct StoredKey {
+    account: &'static str,
+    name: &'static str,
+    cached: Mutex<Option<String>>,
 }
 
-pub fn load() -> Option<String> {
-    load_account(OPENROUTER_ACCOUNT)
+/// What the panel may know about a key.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyStatus {
+    pub connected: bool,
+    pub hint: String,
 }
 
-/// Store a direct web-search API key (Exa/Parallel/Firecrawl).
-pub fn save_search(key: &str) -> Result<(), String> {
-    save_account(SEARCH_ACCOUNT, key)
+impl StoredKey {
+    const fn new(account: &'static str, name: &'static str) -> Self {
+        Self {
+            account,
+            name,
+            cached: Mutex::new(None),
+        }
+    }
+
+    pub fn get(&self) -> Option<String> {
+        let mut cached = self.cached.lock().expect("key lock");
+        if cached.is_none() {
+            *cached = load_account(self.account);
+            if cached.is_some() {
+                eprintln!("[onlyleague] keychain: {} loaded", self.name);
+            }
+        }
+        cached.clone()
+    }
+
+    pub fn save(&self, key: &str) -> Result<KeyStatus, String> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(format!("{} is empty", self.name));
+        }
+        save_account(self.account, key)?;
+        *self.cached.lock().expect("key lock") = Some(key.to_string());
+        Ok(status_of(Some(key)))
+    }
+
+    pub fn status(&self) -> KeyStatus {
+        status_of(self.get().as_deref())
+    }
 }
 
-pub fn load_search() -> Option<String> {
-    load_account(SEARCH_ACCOUNT)
+fn status_of(key: Option<&str>) -> KeyStatus {
+    KeyStatus {
+        connected: key.is_some(),
+        hint: key.map(mask_key).unwrap_or_default(),
+    }
+}
+
+fn mask_key(key: &str) -> String {
+    let length = key.chars().count();
+    if length <= 10 {
+        return "connected".to_string();
+    }
+    let prefix: String = key.chars().take(7).collect();
+    let suffix: String = key.chars().skip(length - 4).collect();
+    format!("{prefix}…{suffix}")
 }
 
 /// Import the OpenRouter key already configured for OpenCode via `opencode auth export`.
@@ -149,6 +203,15 @@ fn opencode_candidates() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_panel_only_sees_a_masked_key() {
+        let status = status_of(Some("sk-or-v1-abcdefgh1234"));
+        assert!(status.connected);
+        assert_eq!(status.hint, "sk-or-v…1234");
+        assert_eq!(status_of(Some("short")).hint, "connected");
+        assert!(!status_of(None).connected);
+    }
 
     #[test]
     fn save_command_rejects_keys_that_could_change_the_command() {

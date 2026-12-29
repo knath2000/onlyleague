@@ -1,4 +1,4 @@
-use crate::ai::{OpenRouterStatus, mask_key};
+use crate::keychain::KeyStatus;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
@@ -6,14 +6,13 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
-use tauri::AppHandle;
 
 const AUTH_URL: &str = "https://openrouter.ai/auth";
 const KEY_URL: &str = "https://openrouter.ai/api/v1/auth/keys";
 
 /// Run the OpenRouter PKCE flow with a loopback callback and store the returned key in the
 /// macOS Keychain. The browser is opened by the app; the user only approves the request.
-pub async fn openrouter(app: AppHandle) -> Result<OpenRouterStatus, String> {
+pub async fn openrouter() -> Result<KeyStatus, String> {
     let verifier = random_token(32)?;
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     let state = random_token(24)?;
@@ -71,13 +70,9 @@ pub async fn openrouter(app: AppHandle) -> Result<OpenRouterStatus, String> {
         .ok_or_else(|| "OpenRouter OAuth returned no API key.".to_string())?
         .to_string();
 
-    crate::keychain::save(&key)?;
-    crate::state::cache_openrouter_key(&app, &key);
+    let status = crate::keychain::OPENROUTER.save(&key)?;
     eprintln!("[onlyleague] openrouter oauth: connected");
-    Ok(OpenRouterStatus {
-        connected: true,
-        hint: mask_key(&key),
-    })
+    Ok(status)
 }
 
 fn random_token(bytes: usize) -> Result<String, String> {

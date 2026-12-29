@@ -1,18 +1,18 @@
 pub mod claude_code;
 pub mod codex;
 pub mod codex_auth;
+pub mod context;
+pub mod conversation;
 pub mod lines;
 pub mod oauth;
 pub mod openrouter;
-pub mod orchestrate;
+pub mod prompt;
 pub mod provider;
 pub mod research;
 pub mod subprocess;
 
 use provider::Provider;
 use serde::{Deserialize, Serialize};
-
-pub const DEFAULT_FOLLOW_UP: &str = "What should I buy next?";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -170,11 +170,16 @@ impl Default for AiState {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OpenRouterStatus {
-    pub connected: bool,
-    pub hint: String,
+impl AiState {
+    /// Record a failed or stopped request. A follow-up's partial answer is dropped; a first
+    /// build keeps its partial text in `streaming_text`.
+    fn fail(&mut self, message: &str) {
+        if self.pending_question.take().is_some() {
+            self.streaming_text.clear();
+        }
+        self.status = AiStatus::Error;
+        self.error = Some(message.to_string());
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -185,21 +190,4 @@ pub struct ProviderStatus {
     /// `cli`, `direct`, or `unavailable`.
     pub mode: String,
     pub hint: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SearchStatus {
-    pub connected: bool,
-    pub hint: String,
-}
-
-pub fn mask_key(key: &str) -> String {
-    let length = key.chars().count();
-    if length <= 10 {
-        return "connected".to_string();
-    }
-    let prefix: String = key.chars().take(7).collect();
-    let suffix: String = key.chars().skip(length - 4).collect();
-    format!("{prefix}…{suffix}")
 }

@@ -231,7 +231,8 @@ mod tests {
     #[test]
     #[ignore = "hits the live OpenRouter API"]
     fn live_web_search_smoke() {
-        let api_key = crate::keychain::load()
+        let api_key = crate::keychain::OPENROUTER
+            .get()
             .or_else(|| crate::keychain::import_from_opencode().ok())
             .expect("an OpenRouter key in the Keychain");
         let result = ask(
@@ -257,7 +258,8 @@ mod tests {
     #[test]
     #[ignore = "hits the live OpenRouter API"]
     fn live_gemini_web_search_smoke() {
-        let api_key = crate::keychain::load()
+        let api_key = crate::keychain::OPENROUTER
+            .get()
             .or_else(|| crate::keychain::import_from_opencode().ok())
             .expect("an OpenRouter key in the Keychain");
         let result = ask(
@@ -283,7 +285,8 @@ mod tests {
     #[test]
     #[ignore = "hits the live OpenRouter API"]
     fn live_minimax_web_search_smoke() {
-        let api_key = crate::keychain::load()
+        let api_key = crate::keychain::OPENROUTER
+            .get()
             .or_else(|| crate::keychain::import_from_opencode().ok())
             .expect("an OpenRouter key in the Keychain");
         let result = ask(

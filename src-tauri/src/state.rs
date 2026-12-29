@@ -1,30 +1,19 @@
-use crate::ai::{AiState, AiStatus};
+use crate::ai::AiState;
+use crate::ai::conversation::{self, Conversation};
 use crate::baseline::{BaselineStatus, MetaBaseline};
 use crate::lcu::champselect::ChampSelectState;
 use crate::lcu::game::{ConnectionStatus, GameEvent, LcuState};
 use crate::liveclient::InGameState;
 use crate::settings::Settings;
 use serde::Serialize;
-use serde_json::json;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager};
 
 #[derive(Default)]
 pub struct AppState {
     pub settings: Mutex<Settings>,
     pub lcu: Mutex<LcuState>,
-    pub ai: Mutex<AiState>,
-    pub openrouter_key: Mutex<Option<String>>,
-    pub search_key: Mutex<Option<String>>,
-    /// The running AI request. Lock order: `ai` before `ai_request`.
-    ai_request: Mutex<Option<AiRequest>>,
-}
-
-/// Each request has its own stop flag, so starting a new request never revives an old one.
-struct AiRequest {
-    cancel: Arc<AtomicBool>,
-    task: Option<tauri::async_runtime::JoinHandle<()>>,
+    pub conversation: Conversation,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -53,59 +42,8 @@ impl AppState {
             baseline: lcu.baseline.clone(),
             baseline_status: lcu.baseline_status,
             baseline_error: lcu.baseline_error.clone(),
-            ai: self.ai.lock().expect("ai lock").clone(),
+            ai: self.conversation.snapshot(),
         }
-    }
-
-    /// Claim the single AI slot and apply `update` in one step, so two quick requests cannot
-    /// both start. Returns the new request's stop flag.
-    pub fn begin_ai(&self, update: impl FnOnce(&mut AiState)) -> Result<Arc<AtomicBool>, String> {
-        let mut ai = self.ai.lock().expect("ai lock");
-        if ai.status == AiStatus::Streaming {
-            return Err("A request is already streaming.".to_string());
-        }
-        update(&mut ai);
-        ai.status = AiStatus::Streaming;
-        let cancel = Arc::new(AtomicBool::new(false));
-        *self.ai_request.lock().expect("ai request lock") = Some(AiRequest {
-            cancel: cancel.clone(),
-            task: None,
-        });
-        Ok(cancel)
-    }
-
-    /// Remember the task so it can be aborted, unless the request was already replaced.
-    pub fn attach_ai_task(
-        &self,
-        cancel: &Arc<AtomicBool>,
-        task: tauri::async_runtime::JoinHandle<()>,
-    ) {
-        let mut request = self.ai_request.lock().expect("ai request lock");
-        match request.as_mut() {
-            Some(request) if Arc::ptr_eq(&request.cancel, cancel) => request.task = Some(task),
-            _ => task.abort(),
-        }
-    }
-
-    /// Run `update` only if the request has not been stopped. The check and the change share
-    /// one lock with stop and reset, so a stopped request can never write to a newer one.
-    pub fn update_ai(&self, cancel: &AtomicBool, update: impl FnOnce(&mut AiState)) -> bool {
-        let mut ai = self.ai.lock().expect("ai lock");
-        if cancel.load(Ordering::SeqCst) {
-            return false;
-        }
-        update(&mut ai);
-        true
-    }
-
-    fn stop_ai(&self, ai: &mut AiState, update: impl FnOnce(&mut AiState)) {
-        if let Some(request) = self.ai_request.lock().expect("ai request lock").take() {
-            request.cancel.store(true, Ordering::SeqCst);
-            if let Some(task) = request.task {
-                task.abort();
-            }
-        }
-        update(ai);
     }
 }
 
@@ -124,7 +62,7 @@ pub fn apply(app: &AppHandle, event: GameEvent) {
         .expect("lcu lock")
         .apply(event);
     if change.reset_ai {
-        reset_ai_silent(app);
+        conversation::reset(app);
     }
     if change.changed {
         emit(app);
@@ -181,134 +119,4 @@ pub fn set_baseline_error(app: &AppHandle, key: &str, error: &str) {
         lcu.baseline = None;
     }
     emit(app);
-}
-
-/// Load the OpenRouter key once, cache it in memory, and return it.
-pub fn openrouter_key(app: &AppHandle) -> Option<String> {
-    let state = app.state::<AppState>();
-    if let Some(key) = state
-        .openrouter_key
-        .lock()
-        .expect("openrouter key lock")
-        .clone()
-    {
-        return Some(key);
-    }
-    let key = crate::keychain::load()?;
-    eprintln!("[onlyleague] keychain: OpenRouter key loaded");
-    *state.openrouter_key.lock().expect("openrouter key lock") = Some(key.clone());
-    Some(key)
-}
-
-pub fn cache_openrouter_key(app: &AppHandle, key: &str) {
-    *app.state::<AppState>()
-        .openrouter_key
-        .lock()
-        .expect("openrouter key lock") = Some(key.to_string());
-}
-
-/// Load the direct web-search key once, cache it in memory, and return it.
-pub fn search_key(app: &AppHandle) -> Option<String> {
-    let state = app.state::<AppState>();
-    if let Some(key) = state.search_key.lock().expect("search key lock").clone() {
-        return Some(key);
-    }
-    let key = crate::keychain::load_search()?;
-    eprintln!("[onlyleague] keychain: search key loaded");
-    *state.search_key.lock().expect("search key lock") = Some(key.clone());
-    Some(key)
-}
-
-pub fn cache_search_key(app: &AppHandle, key: &str) {
-    *app.state::<AppState>()
-        .search_key
-        .lock()
-        .expect("search key lock") = Some(key.to_string());
-}
-
-/// Stop any in-flight AI work and clear the whole conversation.
-pub fn reset_ai_silent(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    let mut ai = state.ai.lock().expect("ai lock");
-    state.stop_ai(&mut ai, |ai| *ai = AiState::default());
-}
-
-pub fn reset_conversation(app: &AppHandle) {
-    reset_ai_silent(app);
-    emit(app);
-}
-
-/// Stop the current request. Text already written for an initial build stays visible.
-pub fn cancel_ai(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    {
-        let mut ai = state.ai.lock().expect("ai lock");
-        if ai.status != AiStatus::Streaming {
-            return;
-        }
-        let question = ai.pending_question.clone();
-        state.stop_ai(&mut ai, |ai| fail_ai(ai, "Stopped."));
-        let provider = ai.provider;
-        let _ = match question {
-            Some(question) => app.emit(
-                "chat-error",
-                json!({ "message": "Stopped.", "question": question, "provider": provider }),
-            ),
-            None => app.emit(
-                "build-error",
-                json!({ "style": ai.style, "message": "Stopped.", "provider": provider }),
-            ),
-        };
-    }
-    emit(app);
-}
-
-/// Record a failed or stopped request. A follow-up's partial answer is dropped; an initial
-/// build keeps its partial text in `streaming_text`.
-pub fn fail_ai(ai: &mut AiState, message: &str) {
-    if ai.pending_question.take().is_some() {
-        ai.streaming_text.clear();
-    }
-    ai.status = AiStatus::Error;
-    ai.error = Some(message.to_string());
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_one_ai_request_can_start() {
-        let state = AppState::default();
-        assert!(state.begin_ai(|_| {}).is_ok());
-        assert!(state.begin_ai(|_| {}).is_err());
-    }
-
-    #[test]
-    fn a_stopped_request_cannot_write_into_the_next_one() {
-        let state = AppState::default();
-        let old = state.begin_ai(|_| {}).unwrap();
-        {
-            let mut ai = state.ai.lock().unwrap();
-            state.stop_ai(&mut ai, |ai| fail_ai(ai, "Stopped."));
-        }
-        let new = state.begin_ai(|ai| ai.streaming_text.clear()).unwrap();
-
-        assert!(!state.update_ai(&old, |ai| ai.streaming_text.push_str("old")));
-        assert!(state.update_ai(&new, |ai| ai.streaming_text.push_str("new")));
-        assert_eq!(state.ai.lock().unwrap().streaming_text, "new");
-    }
-
-    #[test]
-    fn a_failed_first_build_keeps_its_partial_text_and_question() {
-        let mut ai = AiState {
-            note: "vs 3 tanks".to_string(),
-            streaming_text: "Build: Liandry".to_string(),
-            ..AiState::default()
-        };
-        fail_ai(&mut ai, "Stopped.");
-        assert_eq!(ai.streaming_text, "Build: Liandry");
-        assert_eq!(ai.note, "vs 3 tanks");
-        assert!(ai.text.is_empty(), "partial text must not allow follow-ups");
-    }
 }
