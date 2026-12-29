@@ -80,10 +80,12 @@ onlyleague/
 │  ├─ main.tsx, App.tsx, App.test.tsx
 │  ├─ components/
 │  │  ├─ Panel.tsx                 # layout; the parts below fill it
-│  │  ├─ PanelHeader.tsx, Roster.tsx, ObjectivesStrip.tsx
-│  │  ├─ Baseline.tsx, BuildCard.tsx
-│  │  ├─ Composer.tsx              # style buttons and question box
-│  │  ├─ Conversation.tsx          # answers, sources, Stop, Retry
+│  │  ├─ PanelHeader.tsx           # title and connection status
+│  │  ├─ GameBar.tsx               # champion line that opens the game details
+│  │  ├─ Roster.tsx, ObjectivesStrip.tsx, Baseline.tsx, BuildCard.tsx
+│  │  ├─ Conversation.tsx          # the chat: order, following new text, Retry
+│  │  ├─ Bubble.tsx, AnswerText.tsx # bubbles, sources, formatting
+│  │  ├─ Composer.tsx              # style chips, question box, Send/Stop
 │  │  └─ SettingsView.tsx
 │  └─ lib/
 │     ├─ ipc.ts                    # commands, events, types
@@ -304,6 +306,10 @@ the panel prefers `inGame` when present.
 - u.gg supplies win rate and game count only; pick rate and tier stay at 0 and are hidden in the
   card. OP.GG fallback still fills all stats.
 - Between equally levelled skills, the one maxed first is listed first, for both sources.
+- **Second source:** once a u.gg baseline is shown, OP.GG's build for the same pick is loaded in
+  the background. It fills in boots when u.gg lists none (labelled `Boots · OP.GG`) and is sent to
+  the AI as `secondBaseline`. A failure changes nothing, and a late result for an earlier pick is
+  dropped.
 - Cache 24h per `(patch, champion, role, game_mode)`, plus a hard patch boundary.
 
 ### 5.3 Region
@@ -357,9 +363,12 @@ Codex:
 
 Claude Code:
 
-- Runs `claude -p ... --output-format stream-json --verbose --include-partial-messages`.
+- Runs `claude -p ... --output-format stream-json --verbose --include-partial-messages
+  --safe-mode --effort medium --system-prompt ...`. Safe mode keeps the login but leaves out the
+  player's plugins, MCP servers, skills and `CLAUDE.md`.
 - Strips `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN` from the child environment.
-- Uses plan/read-only mode and only allows `WebSearch`/`WebFetch` when web research is on.
+- `--tools WebSearch` when web research is on, otherwise no tools at all. There is no `WebFetch`:
+  u.gg and Mobalytics refuse Claude Code's page reader (403).
 - No Anthropic tokens are read, stored, or logged.
 
 ### 6.2 Game context
@@ -376,6 +385,7 @@ type GameContext = {
   allies: string[];
   enemies: string[];
   baseline: MetaBaseline | null;
+  secondBaseline: MetaBaseline | null; // OP.GG, when the baseline is from u.gg
   inGame: {
     gameTime: number;
     level: number;
@@ -421,21 +431,24 @@ first line includes it (e.g. `Current patch: 16.23.1 (baseline label: 16.23)`).
    the secondary tier at 2 so fallback sites cannot dilute the answer.
 5. Dispatch to the selected provider. OpenRouter enables the `openrouter:web_search` server tool
    (Exa engine, 5 results, 2 searches max, 8-domain allowlist ordered primary-first); Codex direct
-   enables its native `web_search` tool; Claude Code allows `WebSearch`/`WebFetch`. The system
+   enables its native `web_search` tool; Claude Code allows `WebSearch`. The system
    prompt tells every provider to prefer u.gg/Mobalytics and include both in its query.
+   `SearchRule` decides when to search: Codex and OpenRouter verify first, Claude searches at most
+   twice, or only for what is missing when both sites' builds for the patch are in the prompt.
 6. Stream answer text to the UI. Reasoning is not shown; the panel says Thinking until text
    arrives.
-7. Collect provider citations plus markdown links into per-turn sources, and show a per-turn
-   `Web · N sources · M searches` badge.
+7. Collect provider citations plus markdown links into per-turn sources, and show them
+   under each answer. One log line per answer gives provider, model, time to first text, total time
+   and searches.
 8. On timeout/error/empty output → keep the baseline and show the error with Retry.
 
 ### 6.4 Output
 
 The model returns a concise plain-text build plan (no JSON):
 `Build`, `Why`, `Skills/Runes`, `Pivots`, with inline citations when web results are used.
-The panel renders it in a pre-wrap block and lists the `url_citation` sources below it, under
-a `Web · N sources · M searches` badge; the structured baseline cards remain the authoritative
-item/rune view.
+`AnswerText.tsx` shows headings, lists, bold and links as React elements; anything else, HTML
+included, stays plain text. A caption such as `Claude · 2 sources · 1 search` opens the source list.
+The structured baseline cards remain the authoritative item/rune view.
 
 ### 6.5 Request shape
 
@@ -501,13 +514,16 @@ Authorization: Bearer sk-or-...
   - `InProgress` → keep the archived draft, poll Live Client Data, show game clock /
     level / gold / both teams (no hiding; the panel is the companion view).
   - `None` / `Lobby` → "Waiting for champ select" and clear the previous game.
-- **Panel sections:** header → status → champion card → objectives strip (in-game) → roster →
-  baseline cards → style buttons (**AP / AD / Bruiser / Tank / Support**) + composer →
-  streamed AI answer with a provider badge and a Web search/source badge. After a build exists,
-  the composer becomes a follow-up input; user questions and assistant answers render inline
-  with per-turn sources, a Thinking/Writing state, Stop, Retry, and a **New build** button.
-  Style buttons also start a new thread. An empty Ask/initial request sends the default
-  "analyze both comps" prompt; typed text is appended to it.
+- **Panel sections:** header → status → game bar → chat → question box (ADR-020).
+  - **Game bar:** one line with champion and live stats. It opens the objectives, teams and
+    baseline. Open while nothing has been asked, folded by every question, open again after
+    **New build**.
+  - **Chat:** questions on the right, answers on the left, three dots until the first text. New
+    text is followed until its question reaches the top or the player scrolls up. A stopped or
+    failed question keeps its bubble and partial text, with the reason and **Retry**.
+  - **Question box:** fixed at the bottom. **AP / AD / Bruiser / Tank / Support** start a new chat;
+    an empty question sends the default "analyze both comps" prompt. Send turns into Stop while an
+    answer is written.
 - **Settings:** provider (OpenRouter / ChatGPT Codex / Claude Code), per-provider models, Codex
   transport (`auto`/`cli`/`direct`), web research mode + optional direct search key,
   conversation history limit, region override, hotkey, mock mode/scenario, and OpenRouter

@@ -10,10 +10,12 @@ const STATUS_TEXT: Record<Snapshot["connection"], string> = {
 
 type Props = {
   snapshot: Snapshot | null;
+  /** The game is sample data. */
+  mock: boolean;
   onOpenSettings: () => void;
 };
 
-export default function PanelHeader({ snapshot, onOpenSettings }: Props) {
+export default function PanelHeader({ snapshot, mock, onOpenSettings }: Props) {
   const connection = snapshot?.connection ?? "waitingForClient";
   const phase = snapshot?.phase ?? "";
   const inGame = snapshot?.inGame ?? null;
@@ -55,6 +57,7 @@ export default function PanelHeader({ snapshot, onOpenSettings }: Props) {
       <div className="status-row">
         <span className={`status-dot ${inGame ? "live" : connection}`} />
         <span className="status-text">{statusText}</span>
+        {mock ? <span className="phase-pill mock">MOCK</span> : null}
         {inGame ? (
           <span className="phase-pill live">LIVE</span>
         ) : connection === "connected" && phase ? (

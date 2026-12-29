@@ -8,6 +8,7 @@ import {
   openRouterOAuth,
   setOpenRouterKey,
   setSearchKey,
+  type AppInfo,
   type OpenRouterStatus,
   type ProviderStatus,
   type SearchStatus,
@@ -16,6 +17,7 @@ import {
 
 type Props = {
   settings: Settings;
+  appInfo: AppInfo;
   saving: boolean;
   onSave: (settings: Settings) => void;
   onCancel: () => void;
@@ -47,7 +49,13 @@ function statusLine(status: ProviderStatus | null) {
   return `${status.loggedIn ? "Logged in" : "Not logged in"} · ${status.mode} · ${status.hint}`;
 }
 
-export default function SettingsView({ settings, saving, onSave, onCancel }: Props) {
+export default function SettingsView({
+  settings,
+  appInfo,
+  saving,
+  onSave,
+  onCancel,
+}: Props) {
   const [draft, setDraft] = useState<Settings>(settings);
   const [orStatus, setOrStatus] = useState<OpenRouterStatus | null>(null);
   const [orError, setOrError] = useState<string | null>(null);
@@ -399,6 +407,10 @@ export default function SettingsView({ settings, saving, onSave, onCancel }: Pro
             </span>
           </label>
         ) : null}
+
+        <p className="app-version">
+          {appInfo.name} v{appInfo.version} · {appInfo.platform}
+        </p>
       </div>
 
       <footer className="footer settings-footer">

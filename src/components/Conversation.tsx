@@ -1,53 +1,10 @@
-import {
-  askFollowUp,
-  cancelAi,
-  requestBuild,
-  type AiSource,
-  type AiState,
-} from "../lib/ipc";
-import { displayText } from "../lib/text";
+import { useLayoutEffect, useRef } from "react";
+import { askFollowUp, requestBuild, type AiState } from "../lib/ipc";
+import { firstQuestion } from "../lib/text";
+import { AnswerBubble, AnswerCaption, QuestionBubble } from "./Bubble";
 
-function providerLabel(provider: string) {
-  switch (provider) {
-    case "codex":
-      return "Codex";
-    case "claude-code":
-      return "Claude Code";
-    default:
-      return "OpenRouter";
-  }
-}
-
-function SourceList({
-  sources,
-  webSearches,
-}: {
-  sources: AiSource[];
-  webSearches: number;
-}) {
-  if (sources.length === 0 && webSearches === 0) {
-    return null;
-  }
-  return (
-    <div className="ai-sources">
-      <div className="ai-sources-head">
-        <span className="ai-web-badge">Web</span>
-        <span className="ai-sources-meta">
-          {sources.length} source
-          {sources.length === 1 ? "" : "s"}
-          {webSearches > 0
-            ? ` · ${webSearches} search${webSearches === 1 ? "" : "es"}`
-            : ""}
-        </span>
-      </div>
-      {sources.map((source) => (
-        <span key={source.url} className="ai-source">
-          {source.title} — {source.url}
-        </span>
-      ))}
-    </div>
-  );
-}
+/** How far from the followed position still counts as following, in pixels. */
+const NEAR = 24;
 
 type Props = {
   conversation: AiState | null;
@@ -58,6 +15,40 @@ type Props = {
   run: (action: Promise<unknown>) => void;
 };
 
+/** Keep the newest text in view, without pushing its question off the top. */
+function useFollow(questionCount: number) {
+  const chat = useRef<HTMLDivElement>(null);
+  const lastQuestion = useRef<HTMLDivElement>(null);
+  const following = useRef(true);
+  const seen = useRef(questionCount);
+
+  const target = () => {
+    if (!chat.current) {
+      return 0;
+    }
+    const end = chat.current.scrollHeight - chat.current.clientHeight;
+    const question = lastQuestion.current;
+    return Math.max(0, question ? Math.min(end, question.offsetTop - 8) : end);
+  };
+
+  useLayoutEffect(() => {
+    if (questionCount !== seen.current) {
+      seen.current = questionCount;
+      following.current = true;
+    }
+    if (chat.current && following.current) {
+      chat.current.scrollTop = target();
+    }
+  });
+
+  const onScroll = () => {
+    if (chat.current) {
+      following.current = Math.abs(chat.current.scrollTop - target()) < NEAR;
+    }
+  };
+  return { chat, lastQuestion, onScroll };
+}
+
 export default function Conversation({
   conversation,
   hasChampion,
@@ -65,12 +56,15 @@ export default function Conversation({
   localError,
   run,
 }: Props) {
+  const asked = conversation !== null && conversation.status !== "idle";
   const streaming = conversation?.status === "streaming";
-  // An unfinished first build streams into `streamingText` and stays there if it stops.
-  const initialText =
-    conversation?.text ||
-    (conversation?.pendingQuestion ? "" : (conversation?.streamingText ?? ""));
-  const showHint = !localError && (!conversation || conversation.status === "idle");
+  const turns = conversation?.turns ?? [];
+  // A follow-up that is being answered, or that was stopped or failed.
+  const openQuestion = conversation?.pendingQuestion ?? conversation?.failedQuestion ?? null;
+  const partial = conversation?.streamingText ?? "";
+  const { chat, lastQuestion, onScroll } = useFollow(
+    asked ? 1 + turns.length + (openQuestion ? 1 : 0) : 0,
+  );
 
   const retry = () => {
     if (!conversation) {
@@ -84,87 +78,69 @@ export default function Conversation({
     );
   };
 
+  // An unfinished answer: the dots, the text so far, or nothing if it failed right away.
+  const unfinished = streaming || partial ? <AnswerBubble text={partial} /> : null;
+
   return (
-    <section className="ai">
-      <div className="styles-head">
-        <div className="section-label">AI build</div>
-        <div className="ai-head-actions">
-          {conversation?.provider ? (
-            <span className="provider-badge">{providerLabel(conversation.provider)}</span>
-          ) : null}
-          {streaming ? (
-            <button
-              className="btn ghost small"
-              onClick={() => run(cancelAi())}
-            >
-              Stop
-            </button>
-          ) : null}
-        </div>
-      </div>
-
-      {streaming && !conversation?.pendingQuestion ? (
-        <div className="ai-status">
-          {initialText ? "Writing…" : "Thinking…"}
-        </div>
-      ) : null}
-      {initialText ? (
-        <pre className="ai-text">{displayText(initialText)}</pre>
-      ) : null}
-      {conversation ? (
-        <SourceList
-          sources={conversation.sources}
-          webSearches={conversation.webSearches}
-        />
-      ) : null}
-      {conversation?.status === "done" &&
-      conversation.text &&
-      conversation.sources.length === 0 &&
-      conversation.webSearches === 0 ? (
-        <p className="composer-hint">No web sources · meta baseline only.</p>
-      ) : null}
-
-      {conversation?.turns.map((turn, index) => (
-        <div className="turn" key={`${turn.at}-${index}`}>
-          <div className="turn-question">{turn.question}</div>
-          <pre className="ai-text turn-answer">{displayText(turn.answer)}</pre>
-          <SourceList
-            sources={turn.sources}
-            webSearches={turn.webSearches}
+    <div className="chat" ref={chat} onScroll={onScroll}>
+      {asked ? (
+        <>
+          <QuestionBubble
+            text={firstQuestion(conversation.style, conversation.note)}
+            ref={turns.length === 0 && !openQuestion ? lastQuestion : undefined}
           />
-        </div>
-      ))}
+          {conversation.text ? (
+            <>
+              <AnswerBubble text={conversation.text} />
+              <AnswerCaption
+                provider={conversation.provider}
+                sources={conversation.sources}
+                webSearches={conversation.webSearches}
+              />
+            </>
+          ) : (
+            unfinished
+          )}
 
-      {conversation?.pendingQuestion ? (
-        <div className="turn pending">
-          <div className="turn-question">{conversation.pendingQuestion}</div>
-          <div className="ai-status">
-            {conversation.streamingText ? "Writing…" : "Thinking…"}
-          </div>
-          {conversation.streamingText ? (
-            <pre className="ai-text turn-answer">
-              {displayText(conversation.streamingText)}
-            </pre>
+          {turns.map((turn, index) => (
+            <div key={`${turn.at}-${index}`} className="turn">
+              <QuestionBubble
+                text={turn.question}
+                ref={index === turns.length - 1 && !openQuestion ? lastQuestion : undefined}
+              />
+              <AnswerBubble text={turn.answer} />
+              <AnswerCaption
+                provider={turn.provider}
+                sources={turn.sources}
+                webSearches={turn.webSearches}
+              />
+            </div>
+          ))}
+
+          {openQuestion ? (
+            <>
+              <QuestionBubble text={openQuestion} ref={lastQuestion} />
+              {unfinished}
+            </>
           ) : null}
-        </div>
-      ) : null}
 
-      {conversation?.status === "error" && conversation.error ? (
-        <div className="ai-error">
-          <p className="hint error">{conversation.error}</p>
-          <button className="btn ghost small" onClick={retry} disabled={!canAsk}>
-            Retry
-          </button>
-        </div>
-      ) : null}
-      {localError ? <p className="hint error">{localError}</p> : null}
-      {showHint ? (
-        <p className="hint">
+          {conversation.status === "error" ? (
+            <div className="failed">
+              <span>{conversation.error}</span>
+              <button onClick={retry} disabled={!canAsk}>
+                Retry
+              </button>
+            </div>
+          ) : null}
+        </>
+      ) : localError ? null : (
+        <p className="chat-hint">
           {hasChampion
-            ? "Pick a style, or press Ask to analyze both comps."
+            ? "Pick a style, or just press send to compare both teams."
             : "Lock in a champion first."}
         </p>
-      ) : null}
-    </section>
+      )}
+      {localError ? <p className="chat-hint error">{localError}</p> : null}
+    </div>
   );
 }

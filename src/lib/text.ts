@@ -5,12 +5,10 @@ export function formatTime(seconds: number) {
   return `${minutes}:${String(rest).padStart(2, "0")}`;
 }
 
-export function displayText(text: string) {
-  return text
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, "$1 ($2)")
-    .replace(/\*\*([^*]+)\*\*/g, "$1")
-    .replace(/^#{1,6}\s*/gm, "")
-    .replace(/`([^`]+)`/g, "$1");
+/** The first request as the player would have typed it. */
+export function firstQuestion(style: string, note: string) {
+  const build = style && style !== "Custom" ? `${style} build` : "";
+  return [build, note].filter(Boolean).join(": ") || "Best build for this game";
 }
 
 /** The lane to show, if there is one. */

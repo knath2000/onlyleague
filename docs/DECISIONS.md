@@ -353,3 +353,38 @@ exits with 0 even when its command failed, so read the key back before reporting
 
 **Consequences:** Keys stay out of the process list, and a failed save is reported instead of
 looking like success.
+
+---
+
+## ADR-020 — Chat layout with the question box at the bottom
+
+**Status:** accepted · 2026-12-29
+
+**Context:** The question box sat above the answers and the game details above both, so follow-ups
+meant scrolling back and forth in a 380×560 panel.
+
+**Decision:** Make the panel a chat in the style of iOS Messages, with the question box fixed at
+the bottom. The game details fold into one line above the chat. Each answer names the provider that
+wrote it, so `AiTurn` stores its provider and follow-ups no longer change the first answer's. The
+version moves to Settings, and a MOCK tag in the status row marks sample data.
+
+**Consequences:** Seeing the baseline during a chat takes one click. Answers support a small,
+fixed part of Markdown.
+
+---
+
+## ADR-021 — Start Claude Code clean and give it two sources
+
+**Status:** accepted · 2026-12-29 · refines ADR-016
+
+**Context:** A build request through Claude Code took 66 seconds. It started with the player's
+whole personal setup (49,000 tokens), and 40 seconds went to a helper agent whose page reader u.gg
+and Mobalytics refuse, although u.gg's build was already in the prompt.
+
+**Decision:** Run it with `--safe-mode`, its own system prompt, medium effort and `WebSearch` as the
+only tool. Load OP.GG's build next to u.gg's, and let Claude skip the search when both are there for
+the current patch with at least 1,000 games. Do not work around the sites' blocks.
+
+**Consequences:** The same question took 6 to 11 seconds in three runs, with the same items and both
+sites cited; a question that needs the web took about 19. The player's Claude Code customizations
+no longer affect answers. Requires a Claude Code version with `--safe-mode`.

@@ -159,6 +159,7 @@ export type AiSource = {
 };
 
 export type AiTurn = {
+  provider: string;
   question: string;
   answer: string;
   sources: AiSource[];

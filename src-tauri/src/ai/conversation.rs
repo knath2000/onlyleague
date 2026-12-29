@@ -35,7 +35,7 @@ pub fn follow_up(app: &AppHandle, question: String) -> Result<(), String> {
     start(app, Question::FollowUp { question })
 }
 
-/// Stop the current request. Text already written for a first build stays visible.
+/// Stop the current request. Text that is already written stays visible.
 pub fn stop(app: &AppHandle) {
     conversation(app).stop(|ai| {
         ai.fail("Stopped.");
@@ -170,7 +170,6 @@ impl Question {
                 if ai.text.trim().is_empty() {
                     return Err("Ask for an initial build before following up.".to_string());
                 }
-                ai.provider = provider;
                 ai.pending_question = Some(question.clone());
                 ai.streaming_text.clear();
                 ai.error = None;
@@ -181,7 +180,7 @@ impl Question {
         Ok(ai.clone())
     }
 
-    fn finish(&self, ai: &mut AiState, answer: ChatResponse) {
+    fn finish(&self, ai: &mut AiState, provider: Provider, answer: ChatResponse) {
         match self {
             Self::Build { .. } => {
                 ai.text = answer.text;
@@ -189,6 +188,7 @@ impl Question {
                 ai.web_searches = answer.web_searches;
             }
             Self::FollowUp { question } => ai.turns.push(AiTurn {
+                provider,
                 question: question.clone(),
                 answer: answer.text,
                 sources: answer.sources,
@@ -275,7 +275,7 @@ fn start(app: &AppHandle, question: Question) -> Result<(), String> {
     eprintln!(
         "[onlyleague] AI request start: provider={} model={}",
         provider.as_str(),
-        provider.model(&settings)
+        model_name(&provider.model(&settings))
     );
 
     let job = Job {
@@ -294,7 +294,7 @@ async fn run(app: AppHandle, job: Job, cancel: Arc<AtomicBool>) {
     let result = answer(&app, &job, &cancel).await;
     conversation(&app).update(&cancel, |ai| {
         match result {
-            Ok(answer) => job.question.finish(ai, answer),
+            Ok(answer) => job.question.finish(ai, job.settings.provider, answer),
             Err(error) => {
                 eprintln!("[onlyleague] AI request failed: {error}");
                 ai.fail(&error);
@@ -370,7 +370,7 @@ async fn answer(
         "[onlyleague] AI answer: provider={} model={} research={:.1}s first_text={:.1}s \
          total={:.1}s searches={}",
         settings.provider.as_str(),
-        request.model,
+        model_name(&request.model),
         (sent - started).as_secs_f64(),
         (sent - started + first_text.get().copied().unwrap_or(Duration::ZERO)).as_secs_f64(),
         started.elapsed().as_secs_f64(),
@@ -389,6 +389,11 @@ async fn answer(
         );
     }
     Ok(answer)
+}
+
+/// For the log: Claude Code picks the model itself unless one is set.
+fn model_name(model: &str) -> &str {
+    if model.is_empty() { "default" } else { model }
 }
 
 /// Forward answer text to the panel until the request is stopped.
@@ -516,11 +521,15 @@ mod tests {
         let conversation = Conversation::default();
         let first = build("");
         let cancel = begin(&conversation, &first).unwrap();
-        conversation.update(&cancel, |ai| first.finish(ai, answer("Build")));
+        conversation.update(&cancel, |ai| {
+            first.finish(ai, Provider::Codex, answer("Build"))
+        });
 
         let second = follow_up("why?");
         let cancel = begin(&conversation, &second).unwrap();
-        conversation.update(&cancel, |ai| second.finish(ai, answer("Because")));
+        conversation.update(&cancel, |ai| {
+            second.finish(ai, Provider::ClaudeCode, answer("Because"))
+        });
 
         let cancel = begin(&conversation, &follow_up("and boots?")).unwrap();
         conversation.update(&cancel, |ai| {
@@ -532,11 +541,15 @@ mod tests {
         assert_eq!(ai.text, "Build");
         assert_eq!(ai.turns.len(), 1);
         assert_eq!(ai.turns[0].answer, "Because");
+        assert_eq!(ai.provider, Provider::Codex);
+        assert_eq!(ai.turns[0].provider, Provider::ClaudeCode);
         assert_eq!(ai.error.as_deref(), Some("offline"));
-        assert!(ai.streaming_text.is_empty() && ai.pending_question.is_none());
+        assert_eq!(ai.streaming_text, "Half an ans");
+        assert!(ai.pending_question.is_none());
         assert_eq!(ai.failed_question.as_deref(), Some("and boots?"));
 
         begin(&conversation, &follow_up("and boots?")).unwrap();
-        assert!(conversation.snapshot().failed_question.is_none());
+        let ai = conversation.snapshot();
+        assert!(ai.failed_question.is_none() && ai.streaming_text.is_empty());
     }
 }

@@ -294,6 +294,7 @@ mod tests {
             text: "Initial build".to_string(),
             turns: (0..count)
                 .map(|index| AiTurn {
+                    provider: Provider::Codex,
                     question: format!("q{index}"),
                     answer: format!("a{index}"),
                     sources: Vec::new(),

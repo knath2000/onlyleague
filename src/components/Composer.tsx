@@ -1,9 +1,10 @@
 import { useState } from "react";
-import { askFollowUp, requestBuild, resetConversation } from "../lib/ipc";
+import { askFollowUp, cancelAi, requestBuild, resetConversation } from "../lib/ipc";
 
 const STYLES = ["AP", "AD", "Bruiser", "Tank", "Support"] as const;
 
 type Props = {
+  hasChampion: boolean;
   canAsk: boolean;
   streaming: boolean;
   /** There is a build to ask follow-up questions about. */
@@ -11,7 +12,13 @@ type Props = {
   run: (action: Promise<unknown>) => void;
 };
 
-export default function Composer({ canAsk, streaming, hasInitial, run }: Props) {
+export default function Composer({
+  hasChampion,
+  canAsk,
+  streaming,
+  hasInitial,
+  run,
+}: Props) {
   const [note, setNote] = useState("");
 
   const askStyle = (style: string) => {
@@ -34,59 +41,61 @@ export default function Composer({ canAsk, streaming, hasInitial, run }: Props) 
   };
 
   return (
-    <section className="styles">
-      <div className="styles-head">
-        <div className="section-label">Ask for a build</div>
-        {hasInitial ? (
-          <button className="btn ghost small" onClick={newBuild} disabled={streaming}>
-            New build
-          </button>
-        ) : null}
-      </div>
-      <div className="style-grid">
+    <footer className="composer">
+      <div className="chips">
         {STYLES.map((style) => (
           <button
             key={style}
-            className="style-btn"
+            className="chip"
             disabled={!canAsk}
             onClick={() => askStyle(style)}
-            title={`Ask for a ${style.toLowerCase()} build`}
+            title={`Start a new chat with a build for ${style}`}
           >
             {style}
           </button>
         ))}
+        {hasInitial ? (
+          <button className="chip new" onClick={newBuild} disabled={streaming}>
+            New build
+          </button>
+        ) : null}
       </div>
-      <div className="note-row">
+      <div className="composer-row">
         <input
-          className="note-input"
           value={note}
           onChange={(event) => setNote(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === "Enter") {
+            if (event.key === "Enter" && !event.nativeEvent.isComposing) {
               submit();
             }
           }}
-          disabled={!canAsk}
-          placeholder={
-            hasInitial
-              ? "Ask a follow-up…"
-              : "Optional: add a specific question…"
-          }
+          disabled={!hasChampion}
+          aria-label="Question"
+          placeholder={hasInitial ? "Ask a follow-up…" : "Best build, or ask something…"}
         />
-        <button
-          className="btn primary small"
-          onClick={submit}
-          disabled={!canAsk}
-        >
-          {hasInitial ? "Send" : "Ask"}
-        </button>
+        {streaming ? (
+          <button
+            className="send stop"
+            onClick={() => run(cancelAi())}
+            aria-label="Stop"
+            title="Stop"
+          >
+            <span aria-hidden />
+          </button>
+        ) : (
+          <button
+            className="send"
+            onClick={submit}
+            disabled={!canAsk}
+            aria-label="Send"
+            title="Send"
+          >
+            <svg viewBox="0 0 16 16" aria-hidden>
+              <path d="M8 13V3.5M3.8 7.4 8 3.2l4.2 4.2" />
+            </svg>
+          </button>
+        )}
       </div>
-      {hasInitial ? (
-        <p className="composer-hint">
-          Follow-ups always send the current game state. Style buttons start a new
-          thread.
-        </p>
-      ) : null}
-    </section>
+    </footer>
   );
 }

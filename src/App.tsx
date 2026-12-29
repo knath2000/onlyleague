@@ -62,6 +62,7 @@ function App() {
         {view === "settings" && settings ? (
           <SettingsView
             settings={settings}
+            appInfo={appInfo}
             saving={saving}
             onSave={handleSave}
             onCancel={() => setView("panel")}
@@ -70,8 +71,7 @@ function App() {
           <Panel
             snapshot={snapshot}
             conversation={conversation}
-            settings={settings}
-            appInfo={appInfo}
+            mock={settings?.mockMode ?? false}
             onOpenSettings={() => setView("settings")}
           />
         )}
