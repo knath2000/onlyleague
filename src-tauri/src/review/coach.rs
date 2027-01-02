@@ -4,13 +4,13 @@ use crate::ai::provider::Provider;
 use crate::ai::{AiState, ChatMessage};
 use crate::review::Games;
 use crate::review::habits::{self, ENOUGH_GAMES};
-use crate::review::metrics::{Death, clock};
-use crate::riot::record::{Monster, Record, What};
+use crate::review::metrics::{self, Death, clock};
+use crate::riot::record::{Monster, Player, Record, What};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
 /// Raise this when the instructions change, so that reviews from the old ones are not shown.
-const COACH_VERSION: u32 = 1;
+const COACH_VERSION: u32 = 2;
 
 const RULES: &str = "\
 You are OnlyLeague, a concise League of Legends coach who reviews a finished ranked game with the \
@@ -23,6 +23,9 @@ is true, call them early signs, not habits.
 say where a ward was or that an area had no vision.
 - `comparedWithOwnAverage` compares the player with their own games in the same role. Do not \
 compare them with other players or ranks.
+- `teams` has the final scores and roles of all ten players, and `lanes` how each lane stood. Use \
+them for questions about allies, enemies or other lanes. State their results as facts, and bring \
+the advice back to what the player can do. A review without a question stays about the player.
 - Explain why something mattered and what to do instead. Be direct and fair, and do not blame \
 teammates.
 - There are no web sources, so cite none. No code fences. Do not mention that you are an AI.";
@@ -80,6 +83,19 @@ fn facts(games: &Games, index: usize, record: &Record) -> Value {
             "lostTeamGoldLead": game.lost_lead
                 .map(|lead| json!({ "gold": lead.gold, "time": clock(lead.at) })),
         },
+        "teams": {
+            "playerTeam": team(record, me, true),
+            "enemyTeam": team(record, me, false),
+        },
+        "lanes": metrics::lanes(record, me).iter()
+            .map(|lane| json!({
+                "role": lane.role.as_str(),
+                "ally": lane.ally.champion,
+                "enemy": lane.enemy.champion,
+                "allyAheadAt10": lane.at_10,
+                "allyAheadAt15": lane.at_15,
+            }))
+            .collect::<Vec<_>>(),
         "moments": game.moments.iter()
             .map(|moment| json!({ "time": clock(moment.at * 1000), "what": moment.text }))
             .collect::<Vec<_>>(),
@@ -100,6 +116,29 @@ fn facts(games: &Games, index: usize, record: &Record) -> Value {
             let checked = progress.results.iter().filter(|result| result.met.is_some()).count();
             json!({ "goal": progress.goal, "met": format!("{met} of {checked} games since") })
         }),
+    })
+}
+
+/// The final scores of one team. The totals are here because the AI must not add anything up.
+fn team(record: &Record, me: &Player, own: bool) -> Value {
+    let players: Vec<&Player> = record
+        .players
+        .iter()
+        .filter(|player| (player.team == me.team) == own)
+        .collect();
+    json!({
+        "kills": players.iter().map(|player| player.kills).sum::<u32>(),
+        "gold": players.iter().map(|player| player.gold).sum::<u32>(),
+        "players": players.iter()
+            .map(|player| json!({
+                "champion": player.champion,
+                "role": player.role.assigned().map_or("unknown", |role| role.as_str()),
+                "isPlayer": player.number == me.number,
+                "kills": player.kills, "deaths": player.deaths, "assists": player.assists,
+                "cs": player.cs, "gold": player.gold,
+                "wardsPlaced": player.wards_placed, "wardsCleared": player.wards_cleared,
+            }))
+            .collect::<Vec<_>>(),
     })
 }
 
@@ -302,5 +341,101 @@ mod tests {
         println!("{}\n\n{}", request.messages[1].content, answer.text);
         assert!(answer.text.contains("What mattered") && answer.text.contains("Do differently"));
         assert_eq!(answer.web_searches, 0);
+    }
+
+    fn real_game(change: impl FnOnce(&mut Record)) -> Games {
+        let mut record: Record =
+            serde_json::from_str(include_str!("../riot/fixtures/ranked.json")).unwrap();
+        change(&mut record);
+        Games {
+            metrics: vec![measure(&record).unwrap()],
+            records: vec![record],
+            focus: None,
+            store: None,
+        }
+    }
+
+    #[test]
+    fn both_teams_reach_the_ai_with_scores_and_roles() {
+        let games = real_game(|_| {});
+        let brief = Brief::new(&games, None, Provider::Codex).unwrap();
+        let team = |name: &str| brief.facts["teams"][name].clone();
+        let (own, enemy) = (team("playerTeam"), team("enemyTeam"));
+        // Added up by hand from the saved game.
+        assert_eq!((&own["kills"], &own["gold"]), (&json!(32), &json!(61_091)));
+        assert_eq!(
+            (&enemy["kills"], &enemy["gold"]),
+            (&json!(47), &json!(64_491))
+        );
+        for team in [&own, &enemy] {
+            assert_eq!(team["players"].as_array().unwrap().len(), 5);
+        }
+        assert_eq!(own["players"][1]["champion"], "Mordekaiser");
+        assert_eq!(own["players"][1]["isPlayer"], true);
+        assert_eq!(own["players"][0]["isPlayer"], false);
+        let shen = &enemy["players"][0];
+        assert_eq!(
+            (&shen["champion"], &shen["role"]),
+            (&json!("Shen"), &json!("TOP"))
+        );
+        assert_eq!(
+            (&shen["kills"], &shen["deaths"], &shen["assists"]),
+            (&json!(19), &json!(7), &json!(8))
+        );
+        let jungle = &brief.facts["lanes"][1];
+        assert_eq!(
+            (&jungle["ally"], &jungle["enemy"]),
+            (&json!("Mordekaiser"), &json!("Rammus"))
+        );
+        assert_eq!(jungle["allyAheadAt10"], json!({ "cs": 21, "gold": 337 }));
+
+        let history = AiState::default();
+        let follow_up = follow_up_messages(&brief, &history, 5, "How did my allies do?");
+        for messages in [first_messages(&brief), follow_up] {
+            let last = &messages.last().unwrap().content;
+            assert!(last.contains("\"teams\"") && last.contains("\"lanes\""));
+        }
+    }
+
+    #[test]
+    fn a_player_without_a_role_is_still_listed() {
+        let games = real_game(|record| record.players[5].role = crate::lanes::Role::Fill);
+        let brief = Brief::new(&games, None, Provider::Codex).unwrap();
+        let jax = &brief.facts["teams"]["playerTeam"]["players"][0];
+        assert_eq!(
+            (&jax["champion"], &jax["role"]),
+            (&json!("Jax"), &json!("unknown"))
+        );
+        assert_eq!(brief.facts["lanes"].as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    #[ignore = "asks the signed-in Claude Code about the allies in the real game"]
+    fn live_question_about_allies() {
+        use crate::ai::{ChatRequest, claude_code};
+        let brief = Brief::new(&real_game(|_| {}), None, Provider::ClaudeCode).unwrap();
+        let history = AiState {
+            text: "You died to the dragon fights three times.".to_string(),
+            ..AiState::default()
+        };
+        let question = "How did my allies do, and which lane was furthest behind at 15:00?";
+        let request = ChatRequest {
+            model: String::new(),
+            messages: follow_up_messages(&brief, &history, 5, question),
+            max_tokens: 2000,
+            reasoning_effort: None,
+            web: false,
+        };
+        let answer = tauri::async_runtime::block_on(claude_code::stream(
+            &request,
+            Default::default(),
+            |_| {},
+        ))
+        .unwrap();
+        println!(
+            "{}\n{:#}\n\n{}",
+            brief.facts["teams"], brief.facts["lanes"], answer.text
+        );
+        assert!(answer.text.contains("Swain"));
     }
 }

@@ -148,6 +148,41 @@ pub fn measure(record: &Record) -> Option<Metrics> {
     })
 }
 
+/// One role with the two players in it.
+pub struct Lane<'a> {
+    pub role: Role,
+    pub ally: &'a Player,
+    pub enemy: &'a Player,
+    /// Positive means the ally is ahead.
+    pub at_10: Option<LaneDifference>,
+    pub at_15: Option<LaneDifference>,
+}
+
+/// The roles that have exactly one player on each side, from top to support.
+pub fn lanes<'a>(record: &'a Record, me: &Player) -> Vec<Lane<'a>> {
+    [Role::Top, Role::Jungle, Role::Mid, Role::Adc, Role::Support]
+        .into_iter()
+        .filter_map(|role| {
+            let only = |own: bool| {
+                let mut players = record
+                    .players
+                    .iter()
+                    .filter(|player| player.role == role && (player.team == me.team) == own);
+                players.next().filter(|_| players.next().is_none())
+            };
+            let (ally, enemy) = (only(true)?, only(false)?);
+            let at = |minute| lane_difference(record, ally.number, enemy.number, minute);
+            Some(Lane {
+                role,
+                ally,
+                enemy,
+                at_10: at(10),
+                at_15: at(15),
+            })
+        })
+        .collect()
+}
+
 fn lane_difference(record: &Record, me: u8, opponent: u8, minute: u64) -> Option<LaneDifference> {
     // Frames come a few milliseconds late. The last frame of a shorter game must not count.
     let frame = record
@@ -757,5 +792,39 @@ pub mod tests {
         );
         assert_eq!(game.kill_participation, Some(0.5625));
         assert_eq!(game.moments.len(), 3);
+    }
+
+    #[test]
+    fn lanes_pair_the_two_players_of_each_role() {
+        let mut record: Record =
+            serde_json::from_str(include_str!("../riot/fixtures/ranked.json")).unwrap();
+        let me = record.player(record.me).unwrap().clone();
+        let all = lanes(&record, &me);
+        let pairs: Vec<_> = all
+            .iter()
+            .map(|lane| {
+                (
+                    lane.role,
+                    lane.ally.champion.as_str(),
+                    lane.enemy.champion.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                (Role::Top, "Jax", "Shen"),
+                (Role::Jungle, "Mordekaiser", "Rammus"),
+                (Role::Mid, "Swain", "Veigar"),
+                (Role::Adc, "Master Yi", "Varus"),
+                (Role::Support, "Darius", "Lux"),
+            ]
+        );
+        assert_eq!(all[1].at_10, Some(LaneDifference { cs: 21, gold: 337 }));
+
+        // Two mid laners and no top laner on one side: neither role has a clear opponent.
+        record.players[0].role = Role::Mid;
+        let roles: Vec<Role> = lanes(&record, &me).iter().map(|lane| lane.role).collect();
+        assert_eq!(roles, [Role::Jungle, Role::Adc, Role::Support]);
     }
 }

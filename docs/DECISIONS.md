@@ -422,7 +422,8 @@ serve. An AI that reads raw match data miscounts and invents habits.
 **Decision:** Use the client only for the Riot ID, region, game number, queue and the end of a game.
 Games come from Riot's API with the player's own key, and are saved without names or player IDs.
 Tested functions calculate every moment, habit and goal, and the panel shows those directly. The AI
-gets the results and only explains them, without web search. A habit needs 2 games and 30%; under 10
+gets the results and only explains them, without web search. They include both teams' final scores
+and roles and how each lane stood at 10:00 and 15:00, for questions about allies. A habit needs 2 games and 30%; under 10
 games they are called early signs. The player is compared only with their own games in the same role.
 The review has its own conversation, because a new draft resets the build chat.
 
