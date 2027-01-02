@@ -137,6 +137,8 @@ pub struct AiState {
     pub status: AiStatus,
     /// Who answers the initial build. Follow-ups keep their own.
     pub provider: Provider,
+    /// The finished game this is about. Not set for builds.
+    pub match_id: Option<String>,
     pub style: String,
     /// The question typed with the initial build request, so Retry can send it again.
     pub note: String,
@@ -161,6 +163,7 @@ impl Default for AiState {
         Self {
             status: AiStatus::Idle,
             provider: Provider::default(),
+            match_id: None,
             style: String::new(),
             note: String::new(),
             text: String::new(),

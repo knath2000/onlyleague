@@ -1131,3 +1131,171 @@ body {
   border-radius: 2px;
   background: #fff;
 }
+
+/* Build | Review */
+
+.tabs {
+  display: flex;
+  gap: 2px;
+  margin-left: auto;
+  margin-right: 8px;
+  padding: 2px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.tabs button {
+  padding: 3px 10px;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tabs button:hover {
+  color: var(--text);
+}
+
+.tabs button[aria-current] {
+  background: rgba(255, 255, 255, 0.11);
+  color: var(--text);
+}
+
+/* Review */
+
+.review-card {
+  margin-bottom: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.025);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.review-card h2 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.review-card h2 span {
+  color: #ef8a8a;
+}
+
+.review-card h2 span.won {
+  color: #61d08f;
+}
+
+.review-facts {
+  margin: 2px 0 0;
+  font-size: 10.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.review-list {
+  display: grid;
+  gap: 6px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.review-list li {
+  display: flex;
+  gap: 8px;
+}
+
+.review-list time,
+.review-count {
+  flex: none;
+  min-width: 34px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: #ef8a8a;
+}
+
+.review-list time.good {
+  color: #61d08f;
+}
+
+.review-count {
+  min-width: 52px;
+  color: var(--accent);
+}
+
+.review-list li > span:nth-child(2) {
+  flex: 1;
+}
+
+.review-card summary {
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.review-card summary span {
+  font-weight: 400;
+  color: var(--muted);
+}
+
+.review-card details {
+  margin-top: 8px;
+}
+
+.review-card table {
+  width: 100%;
+  margin-top: 4px;
+  border-collapse: collapse;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.review-card th {
+  font-weight: 400;
+  text-align: left;
+  color: var(--muted);
+}
+
+.review-card th:not(:first-child),
+.review-card td {
+  text-align: right;
+}
+
+.link-btn {
+  flex: none;
+  align-self: flex-start;
+  padding: 0;
+  border: none;
+  background: none;
+  color: #7cc0f5;
+  font: inherit;
+  cursor: pointer;
+}
+
+.link-btn:hover {
+  text-decoration: underline;
+}
+
+.review-goal {
+  display: flex;
+  gap: 8px;
+  margin: 4px 0 0;
+}
+
+.review-goal span {
+  flex: 1;
+}
+
+.review-start {
+  display: block;
+  margin: 10px auto;
+}
+
+.review-more {
+  margin-top: 12px;
+}

@@ -25,6 +25,8 @@ ChatGPT/Codex and Claude Code logins.
   streaming the answer with cited sources.
 - Keeps a follow-up conversation; every turn includes the current objectives, KDA, CS, wards,
   gold, items, deaths, and enemy builds, so "what should I buy next?" stays current.
+- After a ranked game, the **Review** tab shows the moments that mattered, habits over your last 20
+  ranked games and one goal to work on. It needs your own Riot API key.
 - Optional ChatGPT/Codex and Claude Code providers use their existing local logins.
 - Runs quietly as a **tray app** with a hotkey-summoned floating panel.
 

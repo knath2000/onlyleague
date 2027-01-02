@@ -10,6 +10,10 @@ flowchart LR
     B --> CS[ChampSelectState]
     DD["Data Dragon"] --> K[Knowledge layer]
     OG["OP.GG MCP"] --> K
+    RA["Riot API"] --> RV[Review<br/>moments + habits]
+    LC -->|Riot ID, game over| RV
+    RV --> AI
+    RV --> UI
     K --> GC[GameContext]
     CS --> GC
     GC --> AI[AI conversation]
@@ -56,12 +60,23 @@ onlyleague/
 │     │  └─ game.rs                # the rules from draft to end of game
 │     ├─ liveclient.rs             # Live Client Data (:2999) -> in-game state
 │     ├─ ddragon.rs                # static data + patch cache
+│     ├─ riot/                     # the player's ranked games (ADR-023)
+│     │  ├─ mod.rs                 # account, servers and hosts
+│     │  ├─ client.rs              # Riot API with rate limits
+│     │  ├─ record.rs              # match + timeline -> what a review needs
+│     │  ├─ store.rs               # one file per game
+│     │  └─ sync.rs                # load new games: tab opened, game over
+│     ├─ review/
+│     │  ├─ mod.rs                 # what the Review tab shows, the chosen goal
+│     │  ├─ metrics.rs             # one game -> deaths, lane, moments
+│     │  ├─ habits.rs              # several games -> habits, goal, averages
+│     │  └─ coach.rs               # what the AI is told
 │     ├─ baseline.rs               # MetaBaseline + skill priority
 │     ├─ baseline_service.rs       # when and where to fetch a baseline
 │     ├─ ugg.rs, opgg.rs           # the two build sources
 │     ├─ ai/
 │     │  ├─ mod.rs                 # AiState, turns, sources, request/response types
-│     │  ├─ conversation.rs        # the one owner: ask, follow up, stop, reset
+│     │  ├─ conversation.rs        # the one owner of the build chat and the review chat
 │     │  ├─ context.rs             # game state -> what the AI needs to know
 │     │  ├─ prompt.rs              # system rules, messages, cache key
 │     │  ├─ provider.rs            # Provider enum: model, readiness, stream
@@ -77,7 +92,7 @@ onlyleague/
 │     ├─ keychain.rs               # stored API keys (macOS Keychain)
 │     └─ mock.rs                   # offline fixtures
 ├─ src/                            # React + TS + Vite
-│  ├─ main.tsx, App.tsx, App.test.tsx
+│  ├─ main.tsx, App.tsx, App.test.tsx, Review.test.tsx
 │  ├─ components/
 │  │  ├─ Panel.tsx                 # layout; the parts below fill it
 │  │  ├─ PanelHeader.tsx           # title and connection status
@@ -85,7 +100,9 @@ onlyleague/
 │  │  ├─ Roster.tsx, ObjectivesStrip.tsx, Baseline.tsx, BuildCard.tsx
 │  │  ├─ Conversation.tsx          # the chat: order, following new text, Retry
 │  │  ├─ Bubble.tsx, AnswerText.tsx # bubbles, sources, formatting
-│  │  ├─ Composer.tsx              # style chips, question box, Send/Stop
+│  │  ├─ Composer.tsx              # style chips above the question box
+│  │  ├─ QuestionBox.tsx           # question field, Send/Stop
+│  │  ├─ ReviewView.tsx            # last game, habits, focus, review chat
 │  │  └─ SettingsView.tsx
 │  └─ lib/
 │     ├─ ipc.ts                    # commands, events, types
@@ -121,7 +138,9 @@ Endpoints used:
 | GET | `/lol-champ-select/v1/session` | Full champ-select session |
 | GET | `/lol-champ-select/v1/current-champion` | Hovered champion id |
 | GET | `/lol-lobby/v2/lobby` | Queue/lobby info |
-| GET | `/lol-summoner/v1/current-summoner` | Account/region |
+| GET | `/lol-summoner/v1/current-summoner` | Riot ID |
+| GET | `/riotclient/region-locale` | Region |
+| GET | `/lol-gameflow/v1/session` | Queue and game number |
 
 WSS subscriptions (subscribe by sending `[5, "<event>"]`; events arrive as
 `[8, "<event>", {eventType, uri, data}]`):
@@ -203,6 +222,21 @@ Champion names are normalized to OP.GG's `UPPER_SNAKE_CASE` (e.g. `Lee Sin` → 
   sources and OP.GG, LoLalytics, MetaSRC, and Riot/wiki pages as fallbacks. The server tool's
   `allowed_domains` is a filter, not a ranking, so the primary-site preference is applied through
   the research query and system prompt (best-effort for this path).
+
+### 3.6 Riot API
+
+The player's own ranked games, with their key in `X-Riot-Token`. The regional host follows from the
+server (`Platform`).
+
+| Endpoint | Purpose |
+| --- | --- |
+| `/riot/account/v1/accounts/by-riot-id/{name}/{tag}` | Player ID for this key |
+| `/lol/match/v5/matches/by-puuid/{id}/ids?type=ranked` | Newest games |
+| `/lol/match/v5/matches/{match}` and `…/timeline` | One game |
+
+Opening the Review tab and the end of a ranked game start a sync. It fetches only games that are not
+saved yet, until 20 count; remakes are saved but do not count. Riot lists a game a little after it
+ended, so the app looks up to six times over about 16 minutes.
 
 ## 4. LCU bridge
 
@@ -533,7 +567,9 @@ Authorization: Bearer sk-or-...
   - **Question box:** fixed at the bottom. **AP / AD / Bruiser / Tank / Support** start a new chat;
     an empty question sends the default "analyze both comps" prompt. Send turns into Stop while an
     answer is written.
-- **Settings:** provider (OpenRouter / ChatGPT Codex / Claude Code), per-provider models, Codex
+- **Review tab:** last game with its moments → AI review → focus → habits → questions. Opening it
+  asks for one review per game (ADR-023).
+- **Settings:** Riot API key, provider (OpenRouter / ChatGPT Codex / Claude Code), per-provider models, Codex
   transport (`auto`/`cli`/`direct`), web research mode + optional direct search key,
   conversation history limit, region override, hotkey, mock mode/scenario, and OpenRouter
   connection (OAuth, Connect from OpenCode, manual key, masked status).
@@ -548,9 +584,13 @@ Commands:
 | `get_state()` | Phase + archived draft + in-game state + baseline |
 | `request_build({style, note})` | Start a streaming initial build |
 | `ask_follow_up({question})` | Continue the conversation with fresh game state |
-| `get_conversation()` | The whole AI conversation |
+| `get_conversation({target})` | The whole `build` or `review` chat |
+| `open_review()` | Everything in the Review tab; also looks for new games |
+| `request_review()` / `ask_about_review({question})` | Review the newest game / ask about it |
+| `set_focus({kind})` | Choose the goal to work on, or `null` for none |
+| `riot_status()` / `set_riot_key(key)` | Riot API key status/storage |
 | `reset_conversation()` | Clear the thread |
-| `cancel_ai()` | Stop the in-flight request |
+| `cancel_ai({target})` | Stop the request of the `build` or `review` chat |
 | `get_settings()` / `save_settings(settings)` | Read/write non-secret settings |
 | `refresh_baseline()` | Re-fetch the meta baseline |
 | `openrouter_status()` | Key connected flag + masked hint |
@@ -567,6 +607,8 @@ Events to the frontend:
 | `state-changed` | Phase + draft + in-game + baseline |
 | `conversation-changed` | The whole conversation (`AiState`), after every change except new text |
 | `answer-token` | The next piece of answer text |
+| `review-conversation-changed`, `review-answer-token` | The same for the review chat |
+| `review-changed` | Newly loaded games with their habits and goal |
 | `open-settings` | – |
 
 `conversation-changed` and `answer-token` are sent while the conversation is locked, so they
@@ -586,10 +628,15 @@ cache/
   ugg/raw/{patch}/{champion}-{game_mode}.json
   opgg/{patch}/{champion}-{role}-{game_mode}.json
   ai/{hash}.json
+review/                             # kept, not a cache
+  account.json
+  {account}/matches/{match}.json    # without names or player IDs
+  {account}/answers/{match}-{provider}-v{n}.json
+  {account}/focus.json
 ```
 
-Keychain: service `onlyleague`, accounts `openrouter` and `search` (direct Exa/Parallel/
-Firecrawl key). Codex and Claude tokens are owned by their CLIs and are never stored by the app.
+Keychain: service `onlyleague`, accounts `openrouter`, `riot` and `search` (direct
+Exa/Parallel/Firecrawl key). Codex and Claude tokens are owned by their CLIs and are never stored by the app.
 
 The release and dev builds share this directory and Keychain entry because the bundle ID is
 unchanged (`com.onlyleague.app`); installing a release does not require reconnecting OpenRouter.

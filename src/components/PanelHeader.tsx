@@ -8,14 +8,29 @@ const STATUS_TEXT: Record<Snapshot["connection"], string> = {
   disconnected: "Client disconnected",
 };
 
+export type Tab = "build" | "review";
+
+const TABS: { tab: Tab; label: string }[] = [
+  { tab: "build", label: "Build" },
+  { tab: "review", label: "Review" },
+];
+
 type Props = {
   snapshot: Snapshot | null;
   /** The game is sample data. */
   mock: boolean;
+  tab: Tab;
   onOpenSettings: () => void;
+  onSelectTab: (tab: Tab) => void;
 };
 
-export default function PanelHeader({ snapshot, mock, onOpenSettings }: Props) {
+export default function PanelHeader({
+  snapshot,
+  mock,
+  tab,
+  onOpenSettings,
+  onSelectTab,
+}: Props) {
   const connection = snapshot?.connection ?? "waitingForClient";
   const phase = snapshot?.phase ?? "";
   const inGame = snapshot?.inGame ?? null;
@@ -34,6 +49,17 @@ export default function PanelHeader({ snapshot, mock, onOpenSettings }: Props) {
             OnlyLeague
           </span>
         </div>
+        <nav className="tabs" aria-label="View">
+          {TABS.map((entry) => (
+            <button
+              key={entry.tab}
+              aria-current={entry.tab === tab ? "page" : undefined}
+              onClick={() => onSelectTab(entry.tab)}
+            >
+              {entry.label}
+            </button>
+          ))}
+        </nav>
         <div className="titlebar-actions">
           <button
             className="icon-btn"

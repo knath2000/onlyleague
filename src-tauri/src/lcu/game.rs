@@ -3,6 +3,7 @@
 
 use crate::baseline::{BaselineStatus, MetaBaseline};
 use crate::lcu::champselect::{self, ChampSelectState};
+use crate::lcu::client::Game;
 use crate::liveclient::{self, InGameState};
 use serde::Serialize;
 use serde_json::Value;
@@ -85,6 +86,33 @@ impl Change {
 /// Phases from the end of champ select until the game is over (ADR-012).
 pub fn is_game_phase(phase: &str) -> bool {
     matches!(phase, "GameStart" | "InProgress" | "Reconnect")
+}
+
+/// Notices when a game is over. It outlives the connection, because the client may restart.
+#[derive(Debug, Default)]
+pub struct GameWatch {
+    playing: Option<Game>,
+}
+
+impl GameWatch {
+    /// Whether the client still has to be asked which game this is. Before the game runs it may
+    /// still name the previous one.
+    pub fn needs_game(&self, phase: &str) -> bool {
+        matches!(phase, "InProgress" | "Reconnect") && self.playing.is_none()
+    }
+
+    pub fn started(&mut self, game: Game) {
+        // Without a number there is nothing to look up later.
+        self.playing = Some(game).filter(|game| game.number.is_some());
+    }
+
+    /// Returns the game once, when the client has moved on from it.
+    pub fn ended(&mut self, phase: &str) -> Option<Game> {
+        if is_game_phase(phase) {
+            return None;
+        }
+        self.playing.take()
+    }
 }
 
 /// Store `next` and return whether it is different.
@@ -262,6 +290,30 @@ mod tests {
         assert!(lcu.apply(GameEvent::LiveDataCleared).reset_ai);
         assert!(lcu.apply(GameEvent::SessionEnded).reset_ai);
         assert!(lcu.champ_select.is_none() && lcu.baseline_key.is_none());
+    }
+
+    #[test]
+    fn a_finished_game_is_reported_once() {
+        let game = Game {
+            number: Some(7),
+            queue_id: 420,
+        };
+        let mut watch = GameWatch::default();
+        // The client still names the previous game in the lobby, so nobody asks there.
+        assert!(!watch.needs_game("Lobby") && !watch.needs_game("ChampSelect"));
+        assert!(!watch.needs_game("GameStart"));
+        assert!(watch.needs_game("InProgress"));
+        watch.started(game);
+        assert!(!watch.needs_game("InProgress"));
+        assert_eq!(watch.ended("Reconnect"), None);
+        assert_eq!(watch.ended("WaitForStats"), Some(game));
+        assert_eq!(watch.ended("EndOfGame"), None);
+
+        watch.started(Game {
+            number: None,
+            ..game
+        });
+        assert!(watch.needs_game("InProgress"));
     }
 
     #[test]

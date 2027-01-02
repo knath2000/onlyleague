@@ -4,13 +4,16 @@ import {
   getClaudeStatus,
   getCodexStatus,
   getOpenRouterStatus,
+  getRiotStatus,
   getSearchStatus,
   openRouterOAuth,
   setOpenRouterKey,
+  setRiotKey,
   setSearchKey,
   type AppInfo,
   type OpenRouterStatus,
   type ProviderStatus,
+  type RiotStatus,
   type SearchStatus,
   type Settings,
 } from "../lib/ipc";
@@ -70,6 +73,11 @@ export default function SettingsView({
   const [searchBusy, setSearchBusy] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
 
+  const [riot, setRiot] = useState<RiotStatus | null>(null);
+  const [riotInput, setRiotInput] = useState("");
+  const [riotBusy, setRiotBusy] = useState(false);
+  const [riotError, setRiotError] = useState<string | null>(null);
+
   useEffect(() => {
     setDraft(settings);
   }, [settings]);
@@ -84,6 +92,9 @@ export default function SettingsView({
     getSearchStatus()
       .then(setSearch)
       .catch(() => setSearch(null));
+    getRiotStatus()
+      .then(setRiot)
+      .catch(() => setRiot(null));
   }, []);
 
   useEffect(() => {
@@ -157,6 +168,23 @@ export default function SettingsView({
       setSearchError(String(error));
     } finally {
       setSearchBusy(false);
+    }
+  };
+
+  const saveRiotKey = async () => {
+    const key = riotInput.trim();
+    if (!key) {
+      return;
+    }
+    setRiotBusy(true);
+    setRiotError(null);
+    try {
+      setRiot(await setRiotKey(key));
+      setRiotInput("");
+    } catch (error) {
+      setRiotError(String(error));
+    } finally {
+      setRiotBusy(false);
     }
   };
 
@@ -339,6 +367,36 @@ export default function SettingsView({
             </span>
           </div>
         ) : null}
+
+        <div className="settings-note">
+          <strong>Riot API</strong>
+          <span className="openrouter-status">
+            {riot?.connected ? `Connected · ${riot.hint}` : "Not connected"}
+          </span>
+          <div className="key-row">
+            <input
+              type="password"
+              value={riotInput}
+              onChange={(event) => setRiotInput(event.target.value)}
+              aria-label="Riot API key"
+              placeholder="RGAPI-…"
+              spellCheck={false}
+            />
+            <button
+              className="btn ghost small"
+              onClick={saveRiotKey}
+              disabled={riotBusy || !riotInput.trim()}
+            >
+              Save key
+            </button>
+          </div>
+          {riotError ? <span className="field-help error">{riotError}</span> : null}
+          <span className="field-help">
+            Loads your own ranked games for the Review tab. Register a personal project at
+            developer.riotgames.com; its development key stops working after 24 hours. Stored
+            in the macOS Keychain.
+          </span>
+        </div>
 
         <label className="field">
           <span className="field-label">Conversation history</span>

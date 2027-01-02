@@ -31,6 +31,7 @@ import App from "./App";
 const IDLE: AiState = {
   status: "idle",
   provider: "codex",
+  matchId: null,
   style: "",
   note: "",
   text: "",

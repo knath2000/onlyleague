@@ -4,9 +4,10 @@ use crate::lcu::{
     client::LcuClient,
     credentials::{self, Credentials},
     events,
-    game::{ConnectionStatus, GameEvent, is_game_phase},
+    game::{ConnectionStatus, GameEvent, GameWatch, is_game_phase},
 };
 use crate::liveclient::LiveClient;
+use crate::riot;
 use crate::state::{self, AppState};
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
@@ -22,6 +23,9 @@ async fn run(app: AppHandle) {
     let mut current: Option<(Credentials, LcuClient)> = None;
     let mut websocket: Option<tauri::async_runtime::JoinHandle<()>> = None;
     let live = LiveClient::new().ok();
+    let mut watch = GameWatch::default();
+    // The client is reachable before anyone is signed in, so ask until it answers.
+    let mut account_known = false;
     let mut was_mock = false;
 
     loop {
@@ -77,8 +81,8 @@ async fn run(app: AppHandle) {
             match LcuClient::new(&credentials) {
                 Ok(client) => match client.phase().await {
                     Ok(_) => {
-                        if let Ok(Some(queue_id)) = client.queue_id().await {
-                            state::apply(&app, GameEvent::Queue(queue_id));
+                        if let Ok(Some(game)) = client.game().await {
+                            state::apply(&app, GameEvent::Queue(game.queue_id));
                         }
                         if let Ok(ddragon) = Ddragon::new()
                             && let Ok(version) = ddragon.latest_version().await
@@ -89,6 +93,7 @@ async fn run(app: AppHandle) {
                         if let Ok(summary) = client.champion_summary().await {
                             state::apply(&app, GameEvent::Champions(&summary));
                         }
+                        account_known = false;
                         current = Some((credentials.clone(), client));
                         state::apply(&app, GameEvent::Connection(ConnectionStatus::Connected));
                         websocket = Some(events::spawn(&app, credentials));
@@ -115,7 +120,12 @@ async fn run(app: AppHandle) {
         }
 
         let healthy = match current.as_ref() {
-            Some((_, client)) => poll(&app, client, live.as_ref()).await,
+            Some((_, client)) => {
+                if !account_known {
+                    account_known = remember_account(&app, client).await;
+                }
+                poll(&app, client, live.as_ref(), &mut watch).await
+            }
             None => true,
         };
 
@@ -136,13 +146,41 @@ async fn run(app: AppHandle) {
     }
 }
 
-async fn poll(app: &AppHandle, client: &LcuClient, live: Option<&LiveClient>) -> bool {
+/// Keep the signed-in account for the review. Returns whether the client knew it.
+async fn remember_account(app: &AppHandle, client: &LcuClient) -> bool {
+    let Ok(Some(account)) = client.account().await else {
+        return false;
+    };
+    if let Err(error) = riot::store::save_account(app, &account) {
+        eprintln!("[onlyleague] review: could not save the account: {error}");
+    }
+    true
+}
+
+async fn poll(
+    app: &AppHandle,
+    client: &LcuClient,
+    live: Option<&LiveClient>,
+    watch: &mut GameWatch,
+) -> bool {
     let Ok(phase) = client.phase().await else {
         return false;
     };
 
     state::apply(app, GameEvent::Phase(&phase));
     state::apply(app, GameEvent::Connection(ConnectionStatus::Connected));
+
+    if watch.needs_game(&phase)
+        && let Ok(Some(game)) = client.game().await
+    {
+        watch.started(game);
+    }
+    if let Some(game) = watch.ended(&phase)
+        && let Some(number) = game.number
+        && riot::is_ranked(game.queue_id)
+    {
+        riot::sync::after_game(app, number);
+    }
 
     if phase == "InProgress" {
         // The champ-select session is gone; archive the draft and follow the live game.
@@ -155,9 +193,9 @@ async fn poll(app: &AppHandle, client: &LcuClient, live: Option<&LiveClient>) ->
         // The queue can change between games without the client restarting. Read it before
         // the baseline fetch picks a game mode.
         if phase == "ChampSelect"
-            && let Ok(Some(queue_id)) = client.queue_id().await
+            && let Ok(Some(game)) = client.game().await
         {
-            state::apply(app, GameEvent::Queue(queue_id));
+            state::apply(app, GameEvent::Queue(game.queue_id));
         }
         state::apply(app, GameEvent::LiveDataCleared);
         match client.session().await {

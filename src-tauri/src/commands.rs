@@ -1,5 +1,7 @@
-use crate::ai::{AiState, conversation};
+use crate::ai::AiState;
+use crate::ai::conversation::{self, Target};
 use crate::keychain::{self, KeyStatus};
+use crate::review::{self, ReviewState, habits::HabitKind};
 use crate::settings::{self, Settings};
 use crate::state::{self, AppState};
 use serde::Serialize;
@@ -74,12 +76,12 @@ pub fn request_build(app: AppHandle, style: String, note: String) -> Result<(), 
 
 #[tauri::command(async)]
 pub fn ask_follow_up(app: AppHandle, question: String) -> Result<(), String> {
-    conversation::follow_up(&app, question)
+    conversation::follow_up(&app, Target::Build, question)
 }
 
 #[tauri::command]
-pub fn get_conversation(state: State<'_, AppState>) -> AiState {
-    state.conversation.snapshot()
+pub fn get_conversation(app: AppHandle, target: Target) -> AiState {
+    target.conversation(&app).snapshot()
 }
 
 #[tauri::command]
@@ -88,8 +90,8 @@ pub fn reset_conversation(app: AppHandle) {
 }
 
 #[tauri::command]
-pub fn cancel_ai(app: AppHandle) {
-    conversation::stop(&app);
+pub fn cancel_ai(app: AppHandle, target: Target) {
+    conversation::stop(&app, target);
 }
 
 #[tauri::command(async)]
@@ -121,6 +123,46 @@ pub fn search_status() -> KeyStatus {
 #[tauri::command(async)]
 pub fn set_search_key(key: String) -> Result<KeyStatus, String> {
     keychain::SEARCH.save(&key)
+}
+
+#[tauri::command(async)]
+pub fn riot_status() -> KeyStatus {
+    keychain::RIOT.status()
+}
+
+#[tauri::command(async)]
+pub fn set_riot_key(key: String) -> Result<KeyStatus, String> {
+    keychain::RIOT.save(&key)
+}
+
+/// Everything in the Review tab. Also looks for new games.
+#[tauri::command(async)]
+pub fn open_review(app: AppHandle) -> ReviewState {
+    let mock = app
+        .state::<AppState>()
+        .settings
+        .lock()
+        .expect("settings lock")
+        .mock_mode;
+    if !mock {
+        crate::riot::sync::start(&app);
+    }
+    review::snapshot(&app)
+}
+
+#[tauri::command(async)]
+pub fn request_review(app: AppHandle) -> Result<(), String> {
+    conversation::review(&app)
+}
+
+#[tauri::command(async)]
+pub fn ask_about_review(app: AppHandle, question: String) -> Result<(), String> {
+    conversation::follow_up(&app, Target::Review, question)
+}
+
+#[tauri::command(async)]
+pub fn set_focus(app: AppHandle, kind: Option<HabitKind>) -> Result<ReviewState, String> {
+    review::set_focus(&app, kind)
 }
 
 #[tauri::command]

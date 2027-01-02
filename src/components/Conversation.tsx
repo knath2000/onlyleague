@@ -1,6 +1,5 @@
-import { useLayoutEffect, useRef } from "react";
-import { askFollowUp, requestBuild, type AiState } from "../lib/ipc";
-import { firstQuestion } from "../lib/text";
+import { useLayoutEffect, useRef, type ReactNode } from "react";
+import type { AiState } from "../lib/ipc";
 import { AnswerBubble, AnswerCaption, QuestionBubble } from "./Bubble";
 
 /** How far from the followed position still counts as following, in pixels. */
@@ -8,11 +7,19 @@ const NEAR = 24;
 
 type Props = {
   conversation: AiState | null;
-  hasChampion: boolean;
+  /** The first question in the player's words. Without one, the first answer stands alone. */
+  firstQuestion: string | null;
+  /** What to do while nothing has been asked. */
+  hint: string | null;
   canAsk: boolean;
   /** Why the last action could not even start. */
   localError: string | null;
-  run: (action: Promise<unknown>) => void;
+  /** Send the failed follow-up again, or the first question if it is null. */
+  onRetry: (failedQuestion: string | null) => void;
+  /** Shown above the chat and scrolls with it. */
+  children?: ReactNode;
+  /** Shown between the first answer and the questions about it. */
+  afterFirst?: ReactNode;
 };
 
 /** Keep the newest text in view, without pushing its question off the top. */
@@ -28,7 +35,11 @@ function useFollow(questionCount: number) {
     }
     const end = chat.current.scrollHeight - chat.current.clientHeight;
     const question = lastQuestion.current;
-    return Math.max(0, question ? Math.min(end, question.offsetTop - 8) : end);
+    if (!question) {
+      // Nothing was asked, so stay where the player is.
+      return chat.current.scrollTop;
+    }
+    return Math.max(0, Math.min(end, question.offsetTop - 8));
   };
 
   useLayoutEffect(() => {
@@ -51,10 +62,13 @@ function useFollow(questionCount: number) {
 
 export default function Conversation({
   conversation,
-  hasChampion,
+  firstQuestion,
+  hint,
   canAsk,
   localError,
-  run,
+  onRetry,
+  children,
+  afterFirst,
 }: Props) {
   const asked = conversation !== null && conversation.status !== "idle";
   const streaming = conversation?.status === "streaming";
@@ -66,29 +80,20 @@ export default function Conversation({
     asked ? 1 + turns.length + (openQuestion ? 1 : 0) : 0,
   );
 
-  const retry = () => {
-    if (!conversation) {
-      return;
-    }
-    const { failedQuestion, style, note } = conversation;
-    run(
-      failedQuestion
-        ? askFollowUp(failedQuestion)
-        : requestBuild(style || "Custom", note),
-    );
-  };
-
   // An unfinished answer: the dots, the text so far, or nothing if it failed right away.
   const unfinished = streaming || partial ? <AnswerBubble text={partial} /> : null;
 
   return (
     <div className="chat" ref={chat} onScroll={onScroll}>
+      {children}
       {asked ? (
         <>
-          <QuestionBubble
-            text={firstQuestion(conversation.style, conversation.note)}
-            ref={turns.length === 0 && !openQuestion ? lastQuestion : undefined}
-          />
+          {firstQuestion ? (
+            <QuestionBubble
+              text={firstQuestion}
+              ref={turns.length === 0 && !openQuestion ? lastQuestion : undefined}
+            />
+          ) : null}
           {conversation.text ? (
             <>
               <AnswerBubble text={conversation.text} />
@@ -101,6 +106,7 @@ export default function Conversation({
           ) : (
             unfinished
           )}
+          {afterFirst}
 
           {turns.map((turn, index) => (
             <div key={`${turn.at}-${index}`} className="turn">
@@ -127,18 +133,16 @@ export default function Conversation({
           {conversation.status === "error" ? (
             <div className="failed">
               <span>{conversation.error}</span>
-              <button onClick={retry} disabled={!canAsk}>
+              <button onClick={() => onRetry(conversation.failedQuestion)} disabled={!canAsk}>
                 Retry
               </button>
             </div>
           ) : null}
         </>
-      ) : localError ? null : (
-        <p className="chat-hint">
-          {hasChampion
-            ? "Pick a style, or just press send to compare both teams."
-            : "Lock in a champion first."}
-        </p>
+      ) : hint && !localError ? (
+        <p className="chat-hint">{hint}</p>
+      ) : (
+        afterFirst
       )}
       {localError ? <p className="chat-hint error">{localError}</p> : null}
     </div>

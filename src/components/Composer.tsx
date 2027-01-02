@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { askFollowUp, cancelAi, requestBuild, resetConversation } from "../lib/ipc";
+import QuestionBox from "./QuestionBox";
 
 const STYLES = ["AP", "AD", "Bruiser", "Tank", "Support"] as const;
 
@@ -60,42 +61,16 @@ export default function Composer({
           </button>
         ) : null}
       </div>
-      <div className="composer-row">
-        <input
-          value={note}
-          onChange={(event) => setNote(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.nativeEvent.isComposing) {
-              submit();
-            }
-          }}
-          disabled={!hasChampion}
-          aria-label="Question"
-          placeholder={hasInitial ? "Ask a follow-up…" : "Best build, or ask something…"}
-        />
-        {streaming ? (
-          <button
-            className="send stop"
-            onClick={() => run(cancelAi())}
-            aria-label="Stop"
-            title="Stop"
-          >
-            <span aria-hidden />
-          </button>
-        ) : (
-          <button
-            className="send"
-            onClick={submit}
-            disabled={!canAsk}
-            aria-label="Send"
-            title="Send"
-          >
-            <svg viewBox="0 0 16 16" aria-hidden>
-              <path d="M8 13V3.5M3.8 7.4 8 3.2l4.2 4.2" />
-            </svg>
-          </button>
-        )}
-      </div>
+      <QuestionBox
+        value={note}
+        onChange={setNote}
+        onSubmit={submit}
+        onStop={() => run(cancelAi("build"))}
+        disabled={!hasChampion}
+        canSend={canAsk}
+        streaming={streaming}
+        placeholder={hasInitial ? "Ask a follow-up…" : "Best build, or ask something…"}
+      />
     </footer>
   );
 }

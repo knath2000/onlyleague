@@ -408,3 +408,29 @@ allies and on `PROMPT_VERSION`.
 **Consequences:** About 4,000 more tokens per question. In replays of that game, the next item
 changed with the fed enemy, and Claude answered in 11 to 15 seconds without searching. Raise
 `PROMPT_VERSION` when the instructions change.
+
+---
+
+## ADR-023 — Review finished games with Riot's API, and let code find the patterns
+
+**Status:** accepted · 2027-01-01
+
+**Context:** Players want to know what decided their last game and what they keep doing wrong. The
+client has match history too, but COMPLIANCE.md forbids using it for data Riot's API is meant to
+serve. An AI that reads raw match data miscounts and invents habits.
+
+**Decision:** Use the client only for the Riot ID, region, game number, queue and the end of a game.
+Games come from Riot's API with the player's own key, and are saved without names or player IDs.
+Tested functions calculate every moment, habit and goal, and the panel shows those directly. The AI
+gets the results and only explains them, without web search. A habit needs 2 games and 30%; under 10
+games they are called early signs. The player is compared only with their own games in the same role.
+The review has its own conversation, because a new draft resets the build chat.
+
+Ward events in Riot's timeline have no position (0 of 252 in a real game), so nothing is said about
+vision near a place. "Without placing a ward in the 2 minutes before" stands in for it. "No ally
+nearby" is an estimate, because positions are known once a minute.
+
+**Consequences:** One AI request per game and provider, when the tab is opened; the answer is saved.
+A game that ends while the tab is open waits for a click. Player IDs differ per API key, so the
+account is looked up by Riot ID every time. Raise `RECORD_VERSION` when a saved game needs more
+data, and `COACH_VERSION` when the instructions change.

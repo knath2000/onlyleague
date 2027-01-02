@@ -3,6 +3,7 @@ use crate::baseline::{BaselineStatus, MetaBaseline};
 use crate::lcu::champselect::ChampSelectState;
 use crate::lcu::game::{ConnectionStatus, GameEvent, LcuState};
 use crate::liveclient::InGameState;
+use crate::riot::sync::Sync;
 use crate::settings::Settings;
 use serde::Serialize;
 use std::sync::Mutex;
@@ -13,6 +14,9 @@ pub struct AppState {
     pub settings: Mutex<Settings>,
     pub lcu: Mutex<LcuState>,
     pub conversation: Conversation,
+    /// The chat about the last game. Separate, because a new draft resets the other one.
+    pub review_conversation: Conversation,
+    pub sync: Sync,
 }
 
 #[derive(Debug, Clone, Serialize)]

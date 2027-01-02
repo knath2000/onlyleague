@@ -58,6 +58,9 @@ pub static OPENROUTER: StoredKey = StoredKey::new("openrouter", "OpenRouter key"
 /// The key for direct web search (Exa, Parallel or Firecrawl).
 pub static SEARCH: StoredKey = StoredKey::new("search", "Search key");
 
+/// The key for Riot's official API, used by the post-game review.
+pub static RIOT: StoredKey = StoredKey::new("riot", "Riot API key");
+
 /// An API key in the macOS login Keychain, kept in memory after it was first needed.
 pub struct StoredKey {
     account: &'static str,

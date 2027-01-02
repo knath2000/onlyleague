@@ -170,6 +170,8 @@ export type AiTurn = {
 export type AiState = {
   status: AiStatus;
   provider: string;
+  /** The finished game this is about. Not set for builds. */
+  matchId: string | null;
   style: string;
   /** The question typed with the initial build request. */
   note: string;
@@ -182,6 +184,74 @@ export type AiState = {
   /** The follow-up that stopped or failed last. */
   failedQuestion: string | null;
   streamingText: string;
+};
+
+/** The two conversations the backend keeps: about the build and about the last game. */
+export type ChatTarget = "build" | "review";
+
+export type Moment = {
+  /** Seconds into the game. */
+  at: number;
+  good: boolean;
+  text: string;
+};
+
+export type Comparison = {
+  label: string;
+  value: number;
+  /** The player's own average in the same role. */
+  average: number;
+  games: number;
+};
+
+export type LastGame = {
+  id: string;
+  champion: string;
+  role: string;
+  opponent: string | null;
+  won: boolean;
+  kills: number;
+  deaths: number;
+  assists: number;
+  cs: number;
+  /** Seconds. */
+  duration: number;
+  moments: Moment[];
+  comparisons: Comparison[];
+};
+
+export type Habit = {
+  kind: string;
+  title: string;
+  goal: string;
+  count: number;
+  games: number;
+};
+
+export type Focus = {
+  kind: string;
+  goal: string;
+  /** Games since the goal was chosen, oldest first. `met` is null if a game cannot tell. */
+  results: { id: string; champion: string; met: boolean | null }[];
+};
+
+export type ReviewState = {
+  hasKey: boolean;
+  hasAccount: boolean;
+  loading: boolean;
+  loaded: number;
+  error: string | null;
+  last: LastGame | null;
+  games: number;
+  /** Too few games to call a pattern a habit. */
+  early: boolean;
+  habits: Habit[];
+  focus: Focus | null;
+};
+
+export type RiotStatus = {
+  connected: boolean;
+  hint: string;
 };
 
 export type OpenRouterStatus = {
@@ -229,11 +299,30 @@ export const requestBuild = (style: string, note: string) =>
 export const askFollowUp = (question: string) =>
   invoke<void>("ask_follow_up", { question });
 
-export const getConversation = () => invoke<AiState>("get_conversation");
+export const getConversation = (target: ChatTarget) =>
+  invoke<AiState>("get_conversation", { target });
 
 export const resetConversation = () => invoke<void>("reset_conversation");
 
-export const cancelAi = () => invoke<void>("cancel_ai");
+export const cancelAi = (target: ChatTarget) =>
+  invoke<void>("cancel_ai", { target });
+
+/** Everything in the Review tab. Also looks for new games. */
+export const openReview = () => invoke<ReviewState>("open_review");
+
+/** Let the AI review the newest game. */
+export const requestReview = () => invoke<void>("request_review");
+
+export const askAboutReview = (question: string) =>
+  invoke<void>("ask_about_review", { question });
+
+export const setFocus = (kind: string | null) =>
+  invoke<ReviewState>("set_focus", { kind });
+
+export const getRiotStatus = () => invoke<RiotStatus>("riot_status");
+
+export const setRiotKey = (key: string) =>
+  invoke<RiotStatus>("set_riot_key", { key });
 
 export const getOpenRouterStatus = () =>
   invoke<OpenRouterStatus>("openrouter_status");
@@ -257,17 +346,30 @@ export const getSearchStatus = () => invoke<SearchStatus>("search_status");
 export const setSearchKey = (key: string) =>
   invoke<SearchStatus>("set_search_key", { key });
 
+const CHAT_EVENTS: Record<ChatTarget, { changed: string; token: string }> = {
+  build: { changed: "conversation-changed", token: "answer-token" },
+  review: { changed: "review-conversation-changed", token: "review-answer-token" },
+};
+
 /** The conversation after every change except new answer text. */
 export const onConversationChanged = (
+  target: ChatTarget,
   cb: (conversation: AiState) => void,
 ): Promise<UnlistenFn> =>
-  listen<AiState>("conversation-changed", (event) => cb(event.payload));
+  listen<AiState>(CHAT_EVENTS[target].changed, (event) => cb(event.payload));
 
 /** The next piece of the answer that is being written. */
 export const onAnswerToken = (
+  target: ChatTarget,
   cb: (token: string) => void,
 ): Promise<UnlistenFn> =>
-  listen<string>("answer-token", (event) => cb(event.payload));
+  listen<string>(CHAT_EVENTS[target].token, (event) => cb(event.payload));
+
+/** Newly loaded games, and everything that follows from them. */
+export const onReviewChanged = (
+  cb: (review: ReviewState) => void,
+): Promise<UnlistenFn> =>
+  listen<ReviewState>("review-changed", (event) => cb(event.payload));
 
 export const hidePanel = () => invoke<void>("hide_panel");
 

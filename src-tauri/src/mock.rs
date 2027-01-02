@@ -3,6 +3,9 @@ use crate::lanes::{GameMode, Role};
 use crate::lcu::champselect;
 use crate::lcu::game::ConnectionStatus;
 use crate::liveclient;
+use crate::riot::record::{
+    Event, Frame, Monster, Place, Player, PlayerFrame, RECORD_VERSION, Record, What,
+};
 use crate::state::{self, AppState};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -263,5 +266,137 @@ pub fn baseline_fixture() -> MetaBaseline {
         source: "OP.GG".to_string(),
         source_url: Some("https://op.gg/lol/champions/ahri/build/mid".to_string()),
         fetched_at: 0,
+    }
+}
+
+/// Twelve finished ranked games for the Review tab, newest first. Nothing in them is random.
+pub fn ranked_games() -> Vec<Record> {
+    (0..12).map(ranked_game).collect()
+}
+
+fn ranked_game(index: u64) -> Record {
+    const MINUTE: u64 = 60_000;
+    const ME: u8 = 3;
+    const RIVER: f64 = 9500.0;
+    const CHAMPIONS: [&str; 10] = [
+        "Darius", "Vi", "Ahri", "Jhin", "Thresh", "Yasuo", "Lee Sin", "Zed", "Jinx", "Leona",
+    ];
+    const ROLES: [Role; 5] = [Role::Top, Role::Jungle, Role::Mid, Role::Adc, Role::Support];
+
+    let won = index % 3 == 1;
+    let minutes = 27 + index % 5;
+    // The player falls behind in lane in two of three games.
+    let slow = index % 3 != 1;
+    let kill = |at: u64, killer: u8, victim: u8, assists: &[u8], x: f64| Event {
+        at,
+        what: What::Kill {
+            killer,
+            victim,
+            assists: assists.to_vec(),
+            place: Some(Place { x, y: x }),
+        },
+    };
+    let monster = |at: u64, team: i64, kind: Monster| Event {
+        at,
+        what: What::Monster { team, kind },
+    };
+    let ward = |at: u64| Event {
+        at,
+        what: What::WardPlaced { by: ME },
+    };
+
+    let mut events = vec![ward(3 * MINUTE), monster(7 * MINUTE, 100, Monster::Dragon)];
+    if slow {
+        events.push(kill(8 * MINUTE + 12_000, 7, ME, &[8], RIVER));
+    }
+    events.push(kill(11 * MINUTE + 30_000, ME, 8, &[2], RIVER));
+    events.push(ward(12 * MINUTE));
+    if index.is_multiple_of(2) {
+        events.push(kill(13 * MINUTE + 5_000, 8, ME, &[], RIVER));
+    }
+    events.push(kill(17 * MINUTE + 48_000, ME, 9, &[4, 5], 7000.0));
+    if !won {
+        events.push(kill(21 * MINUTE + 20_000, 8, ME, &[7, 10], RIVER));
+        events.push(monster(22 * MINUTE + 2_000, 200, Monster::Baron));
+    }
+    let count = |number: u8, as_victim: bool| {
+        events
+            .iter()
+            .filter(|event| match event.what {
+                What::Kill { killer, victim, .. } => {
+                    number == if as_victim { victim } else { killer }
+                }
+                _ => false,
+            })
+            .count() as u32
+    };
+
+    let players = (1..=10u8)
+        .map(|number| {
+            let me = number == ME;
+            Player {
+                number,
+                team: if number <= 5 { 100 } else { 200 },
+                champion: CHAMPIONS[usize::from(number - 1)].to_string(),
+                role: ROLES[usize::from(number - 1) % 5],
+                won: (number <= 5) == won,
+                // The others' kills are not in the events, which only follow the player.
+                kills: count(number, false) + if me { 0 } else { 3 },
+                deaths: count(number, true),
+                assists: if me { 2 + index as u32 % 4 } else { 1 },
+                cs: (minutes * if me && slow { 6 } else { 7 }) as u32,
+                gold: 11_000,
+                wards_placed: if me { 7 + index as u32 % 3 } else { 9 },
+                control_wards: u32::from(!me || index % 4 == 3),
+                wards_cleared: if me { 1 + index as u32 % 2 } else { 2 },
+            }
+        })
+        .collect();
+    let frames = (0..=minutes)
+        .map(|minute| {
+            let players = (1..=10u8)
+                .map(|number| {
+                    let (mut gold, mut cs) = (500 + minute * 400, minute * 7);
+                    if number == ME && slow {
+                        gold -= minute * 45;
+                        cs -= minute * (1 + index % 2);
+                    }
+                    // The team is ahead until the Baron goes to the other side.
+                    if number == 4 {
+                        gold += minute.min(21) * 160;
+                    }
+                    if number == 9 && !won && minute > 21 {
+                        gold += (minute - 21) * 1400;
+                    }
+                    PlayerFrame {
+                        number,
+                        gold: gold as i64,
+                        cs: cs as i64,
+                        place: Some(Place {
+                            x: 1000.0 + f64::from(number) * 500.0,
+                            y: 1000.0,
+                        }),
+                    }
+                })
+                .collect();
+            Frame {
+                at: minute * MINUTE,
+                players,
+            }
+        })
+        .collect();
+
+    Record {
+        version: RECORD_VERSION,
+        id: format!("MOCK_{}", 100 - index),
+        queue: 420,
+        patch: "mock".to_string(),
+        ended_at: (100 - index) * 60 * MINUTE,
+        duration: minutes * MINUTE,
+        remake: false,
+        me: ME,
+        players,
+        frames,
+        events,
     }
 }

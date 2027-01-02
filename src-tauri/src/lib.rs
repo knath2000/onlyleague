@@ -11,6 +11,8 @@ mod liveclient;
 mod mock;
 mod opgg;
 mod panel;
+mod review;
+mod riot;
 mod settings;
 mod shortcut;
 mod state;
@@ -47,6 +49,12 @@ pub fn run() {
             commands::claude_status,
             commands::search_status,
             commands::set_search_key,
+            commands::riot_status,
+            commands::set_riot_key,
+            commands::open_review,
+            commands::request_review,
+            commands::ask_about_review,
+            commands::set_focus,
             commands::openrouter_oauth,
             commands::get_app_info,
             commands::hide_panel,
